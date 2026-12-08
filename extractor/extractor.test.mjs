@@ -229,8 +229,8 @@ test('extractArchive builds valid ZIP readable by Python zipfile with schema v1 
   const md1 = [
     '# Overview',
     '',
-    '[[https://cdn.example.com/arch.png](https://cdn.example.com/arch.png)]',
-    '<img src="[https://cdn.example.com/arch.png](https://cdn.example.com/arch.png)" alt="dup" />',
+    '!' + '[arch](https://cdn.example.com/arch.png)',
+    '<img src="https://cdn.example.com/arch.png" alt="dup" />',
     '',
     '```mermaid',
     'graph LR',
@@ -240,7 +240,7 @@ test('extractArchive builds valid ZIP readable by Python zipfile with schema v1 
     'Code ref: [lib/app.dart:10-25]() and [handler](lib/app.dart#L10-L25).',
     '',
     '```md',
-    '[https://cdn.example.com/ignored.png]',
+    '!' + '[ignored](https://cdn.example.com/ignored.png)',
     '```',
   ].join('\n');
 
@@ -354,12 +354,12 @@ with zipfile.ZipFile(sys.argv[1], 'r') as zf:
     assert.equal(inspected.manifest.diagrams.length, 1);
     assert.equal(inspected.manifest.diagrams[0].file, 'diagrams/1-overview-1.mmd');
 
-    assert.ok(inspected.art1.includes('[../assets/arch.png]'));
+    assert.ok(inspected.art1.includes('!' + '[arch](../assets/arch.png)'));
     assert.ok(inspected.art1.includes('<img src="../assets/arch.png" alt="dup" />'));
     assert.ok(inspected.art1.includes('[lib/app.dart:10-25]()'));
     assert.ok(inspected.art1.includes('[handler](lib/app.dart#L10-L25)'));
     assert.ok(inspected.art1.includes('```mermaid\ngraph LR\n  A --> B\n```'));
-    assert.ok(inspected.art1.includes('[https://cdn.example.com/ignored.png]'));
+    assert.ok(inspected.art1.includes('!' + '[ignored](https://cdn.example.com/ignored.png)'));
     assert.equal(inspected.art2, md2);
     assert.equal(inspected.diag1, 'graph LR\n  A --> B\n');
     assert.deepEqual(inspected.img, Array.from(fakePngBytes));
