@@ -1,0 +1,267 @@
+package schema
+
+import (
+	"archive/zip"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+)
+
+// LoadArchive reads and validates a DeepWiki archive from either a plain directory or a .zip file.
+// Zip archives may store manifest.json at the root or inside a single top-level wrapper directory.
+func LoadArchive(archivePath string) (*Archive, error) {
+	expanded, err := ExpandPath(archivePath)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(expanded)
+	if err != nil {
+		return nil, fmt.Errorf("stat archive %q: %w", expanded, err)
+	}
+	if info.IsDir() {
+		return loadFromDir(expanded)
+	}
+	return loadFromZip(expanded)
+}
+
+func loadFromDir(root string) (*Archive, error) {
+	manifestBytes, err := os.ReadFile(filepath.Join(root, "manifest.json"))
+	if err != nil {
+		return nil, fmt.Errorf("read manifest.json: %w", err)
+	}
+
+	readFile := func(rel string) ([]byte, error) {
+		cleaned, err := cleanArchiveRelPath(rel)
+		if err != nil {
+			return nil, err
+		}
+		return os.ReadFile(filepath.Join(root, filepath.FromSlash(cleaned)))
+	}
+
+	arch, err := assembleArchive(manifestBytes, readFile)
+	if err != nil {
+		return nil, err
+	}
+
+	// Load all files present under assets/ and diagrams/.
+	if err := walkDirSubtree(root, "assets", func(rel string, data []byte) {
+		arch.Assets[rel] = data
+	}); err != nil {
+		return nil, err
+	}
+	if err := walkDirSubtree(root, "diagrams", func(rel string, data []byte) {
+		arch.Diagrams[rel] = string(data)
+	}); err != nil {
+		return nil, err
+	}
+
+	return arch, nil
+}
+
+func walkDirSubtree(root, subdir string, fn func(rel string, data []byte)) error {
+	subPath := filepath.Join(root, subdir)
+	info, err := os.Stat(subPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("stat %s: %w", subdir, err)
+	}
+	if !info.IsDir() {
+		return nil
+	}
+	return filepath.WalkDir(subPath, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return fmt.Errorf("read %s: %w", rel, err)
+		}
+		fn(filepath.ToSlash(rel), data)
+		return nil
+	})
+}
+
+func loadFromZip(zipPath string) (*Archive, error) {
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return nil, fmt.Errorf("open zip archive %q: %w", zipPath, err)
+	}
+	defer zr.Close()
+
+	prefix, err := findZipRootPrefix(zr.File)
+	if err != nil {
+		return nil, err
+	}
+
+	entries := make(map[string]*zip.File, len(zr.File))
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		name := normalizeZipEntryName(f.Name)
+		if name == "" || strings.HasPrefix(name, "__MACOSX/") {
+			continue
+		}
+		if prefix != "" {
+			if !strings.HasPrefix(name, prefix) {
+				continue
+			}
+			name = strings.TrimPrefix(name, prefix)
+		}
+		cleaned, err := cleanArchiveRelPath(name)
+		if err != nil {
+			continue
+		}
+		entries[cleaned] = f
+	}
+
+	readZipEntry := func(f *zip.File) ([]byte, error) {
+		rc, err := f.Open()
+		if err != nil {
+			return nil, err
+		}
+		defer rc.Close()
+		return io.ReadAll(rc)
+	}
+
+	manifestEntry, ok := entries["manifest.json"]
+	if !ok {
+		return nil, errors.New("zip archive missing manifest.json")
+	}
+	manifestBytes, err := readZipEntry(manifestEntry)
+	if err != nil {
+		return nil, fmt.Errorf("read manifest.json from zip: %w", err)
+	}
+
+	readFile := func(rel string) ([]byte, error) {
+		cleaned, err := cleanArchiveRelPath(rel)
+		if err != nil {
+			return nil, err
+		}
+		f, ok := entries[cleaned]
+		if !ok {
+			return nil, fmt.Errorf("%w: %s", os.ErrNotExist, cleaned)
+		}
+		return readZipEntry(f)
+	}
+
+	arch, err := assembleArchive(manifestBytes, readFile)
+	if err != nil {
+		return nil, err
+	}
+
+	for rel, f := range entries {
+		switch {
+		case strings.HasPrefix(rel, "assets/"):
+			data, err := readZipEntry(f)
+			if err != nil {
+				return nil, fmt.Errorf("read asset %s: %w", rel, err)
+			}
+			arch.Assets[rel] = data
+		case strings.HasPrefix(rel, "diagrams/"):
+			data, err := readZipEntry(f)
+			if err != nil {
+				return nil, fmt.Errorf("read diagram %s: %w", rel, err)
+			}
+			arch.Diagrams[rel] = string(data)
+		}
+	}
+
+	return arch, nil
+}
+
+func normalizeZipEntryName(name string) string {
+	s := strings.ReplaceAll(name, "\\", "/")
+	s = strings.TrimPrefix(s, "./")
+	s = strings.TrimPrefix(s, "/")
+	return path.Clean(s)
+}
+
+func findZipRootPrefix(files []*zip.File) (string, error) {
+	var depthOnePrefixes []string
+	for _, f := range files {
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		name := normalizeZipEntryName(f.Name)
+		if strings.HasPrefix(name, "__MACOSX/") {
+			continue
+		}
+		if name == "manifest.json" {
+			return "", nil
+		}
+		parts := strings.Split(name, "/")
+		if len(parts) == 2 && parts[1] == "manifest.json" {
+			depthOnePrefixes = append(depthOnePrefixes, parts[0]+"/")
+		}
+	}
+	if len(depthOnePrefixes) == 1 {
+		return depthOnePrefixes[0], nil
+	}
+	if len(depthOnePrefixes) > 1 {
+		return "", fmt.Errorf("zip archive contains multiple top-level manifest.json files: %v", depthOnePrefixes)
+	}
+	return "", errors.New("zip archive missing manifest.json at root or top-level wrapper directory")
+}
+
+func assembleArchive(manifestBytes []byte, readFile func(rel string) ([]byte, error)) (*Archive, error) {
+	var m Manifest
+	if err := json.Unmarshal(manifestBytes, &m); err != nil {
+		return nil, fmt.Errorf("parse manifest.json: %w", err)
+	}
+	if err := m.Validate(); err != nil {
+		return nil, err
+	}
+
+	arch := &Archive{
+		Manifest: m,
+		Articles: make(map[string]string),
+		Assets:   make(map[string][]byte),
+		Diagrams: make(map[string]string),
+	}
+
+	for _, node := range FlattenTOC(m.TOC) {
+		data, err := readFile(node.File)
+		if err != nil {
+			return nil, fmt.Errorf("missing or unreadable article file %q for toc node %q: %w", node.File, node.Slug, err)
+		}
+		arch.Articles[node.Slug] = string(data)
+	}
+
+	for _, asset := range m.Assets {
+		cleaned, err := cleanArchiveRelPath(asset.Path)
+		if err != nil {
+			continue
+		}
+		if data, err := readFile(cleaned); err == nil {
+			arch.Assets[cleaned] = data
+		}
+	}
+
+	for _, diag := range m.Diagrams {
+		cleaned, err := cleanArchiveRelPath(diag.File)
+		if err != nil {
+			continue
+		}
+		if data, err := readFile(cleaned); err == nil {
+			arch.Diagrams[cleaned] = string(data)
+		}
+	}
+
+	return arch, nil
+}

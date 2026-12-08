@@ -1,0 +1,342 @@
+package schema
+
+import (
+	"archive/zip"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func sampleManifest() Manifest {
+	return Manifest{
+		SchemaVersion: 1,
+		Owner:         "sindresorhus",
+		Repo:          "awesome",
+		Title:         "sindresorhus/awesome",
+		DeepWikiURL:   "https://deepwiki.com/sindresorhus/awesome",
+		GitHubURL:     "https://github.com/sindresorhus/awesome",
+		CommitHash:    "c4919d35a1b2c3d4e5f60718293a4b5c6d7e8f90",
+		ExtractedAt:   "2026-12-08T18:00:00Z",
+		TOC: []TocNode{
+			{
+				ID:    "1",
+				Title: "Overview",
+				Slug:  "1-overview",
+				File:  "articles/1-overview.md",
+				Children: []TocNode{
+					{
+						ID:       "1.1",
+						Title:    "Getting Started",
+						Slug:     "1.1-getting-started",
+						File:     "articles/1.1-getting-started.md",
+						Children: []TocNode{},
+					},
+					{
+						ID:    "1.2",
+						Title: "Architecture",
+						Slug:  "1.2-architecture",
+						File:  "articles/1.2-architecture.md",
+						Children: []TocNode{
+							{
+								ID:       "1.2.1",
+								Title:    "State",
+								Slug:     "1.2.1-state",
+								File:     "articles/1.2.1-state.md",
+								Children: []TocNode{},
+							},
+						},
+					},
+				},
+			},
+			{
+				ID:       "2",
+				Title:    "Data Layer",
+				Slug:     "2-data-layer",
+				File:     "articles/2-data-layer.md",
+				Children: []TocNode{},
+			},
+		},
+		Assets: []AssetEntry{
+			{
+				Path:        "assets/architecture.png",
+				OriginalURL: "https://example.com/architecture.png",
+				MimeType:    "image/png",
+			},
+		},
+		Diagrams: []DiagramEntry{
+			{
+				ArticleSlug: "1-overview",
+				Index:       1,
+				Format:      "mermaid",
+				File:        "diagrams/1-overview-1.mmd",
+			},
+		},
+	}
+}
+
+func sampleArchiveFiles(t *testing.T, m Manifest) map[string][]byte {
+	t.Helper()
+	manifestBytes, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal manifest: %v", err)
+	}
+	return map[string][]byte{
+		"manifest.json":                  manifestBytes,
+		"articles/1-overview.md":         []byte("# Overview\n\nHello world.\n"),
+		"articles/1.1-getting-started.md": []byte("# Getting Started\n"),
+		"articles/1.2-architecture.md":   []byte("# Architecture\n"),
+		"articles/1.2.1-state.md":        []byte("# State\n"),
+		"articles/2-data-layer.md":       []byte("# Data Layer\n"),
+		"assets/architecture.png":        []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a},
+		"diagrams/1-overview-1.mmd":      []byte("flowchart TD\n  A --> B\n"),
+	}
+}
+
+func writeDirArchive(t *testing.T, root string, files map[string][]byte) {
+	t.Helper()
+	for rel, data := range files {
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", full, err)
+		}
+		if err := os.WriteFile(full, data, 0o644); err != nil {
+			t.Fatalf("write %s: %v", full, err)
+		}
+	}
+}
+
+func writeZipArchive(t *testing.T, zipPath, prefix string, files map[string][]byte) {
+	t.Helper()
+	f, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatalf("create zip %s: %v", zipPath, err)
+	}
+	defer f.Close()
+
+	zw := zip.NewWriter(f)
+	for rel, data := range files {
+		w, err := zw.Create(prefix + rel)
+		if err != nil {
+			t.Fatalf("create zip entry %s: %v", rel, err)
+		}
+		if _, err := w.Write(data); err != nil {
+			t.Fatalf("write zip entry %s: %v", rel, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("close zip: %v", err)
+	}
+}
+
+func TestExpandPath(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatalf("UserHomeDir: %v", err)
+	}
+
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"empty", "", ""},
+		{"tilde only", "~", home},
+		{"tilde with spaces and parens", "~/My Docs (2026)/deepwiki (v1)/archive.zip", filepath.Join(home, "My Docs (2026)/deepwiki (v1)/archive.zip")},
+		{"relative path unchanged", "relative/path (1)/dir", "relative/path (1)/dir"},
+		{"non-leading tilde unchanged", "/tmp/~user/file", "/tmp/~user/file"},
+		{"tilde user prefix unchanged", "~other/file", "~other/file"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ExpandPath(tc.in)
+			if err != nil {
+				t.Fatalf("ExpandPath(%q) error: %v", tc.in, err)
+			}
+			if got != tc.want {
+				t.Fatalf("ExpandPath(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFlattenTOCAndIDToSlugMap(t *testing.T) {
+	m := sampleManifest()
+	flat := FlattenTOC(m.TOC)
+	gotIDs := make([]string, len(flat))
+	for i, n := range flat {
+		gotIDs[i] = n.ID
+	}
+	wantIDs := []string{"1", "1.1", "1.2", "1.2.1", "2"}
+	if !reflect.DeepEqual(gotIDs, wantIDs) {
+		t.Fatalf("FlattenTOC order = %v, want %v", gotIDs, wantIDs)
+	}
+
+	idMap := BuildIDToSlugMap(m.TOC)
+	wantMap := map[string]string{
+		"1":     "1-overview",
+		"1.1":   "1.1-getting-started",
+		"1.2":   "1.2-architecture",
+		"1.2.1": "1.2.1-state",
+		"2":     "2-data-layer",
+	}
+	if !reflect.DeepEqual(idMap, wantMap) {
+		t.Fatalf("BuildIDToSlugMap = %v, want %v", idMap, wantMap)
+	}
+}
+
+func TestLoadArchiveDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "archive dir (v1)")
+	m := sampleManifest()
+	files := sampleArchiveFiles(t, m)
+	writeDirArchive(t, dir, files)
+
+	arch, err := LoadArchive(dir)
+	if err != nil {
+		t.Fatalf("LoadArchive(dir) error: %v", err)
+	}
+	assertArchiveLoaded(t, arch, m)
+}
+
+func TestLoadArchiveZipAtRoot(t *testing.T) {
+	zipPath := filepath.Join(t.TempDir(), "awesome list (root).zip")
+	m := sampleManifest()
+	writeZipArchive(t, zipPath, "", sampleArchiveFiles(t, m))
+
+	arch, err := LoadArchive(zipPath)
+	if err != nil {
+		t.Fatalf("LoadArchive(zip root) error: %v", err)
+	}
+	assertArchiveLoaded(t, arch, m)
+}
+
+func TestLoadArchiveZipWithWrapperDir(t *testing.T) {
+	zipPath := filepath.Join(t.TempDir(), "awesome list (wrapped).zip")
+	m := sampleManifest()
+	files := sampleArchiveFiles(t, m)
+	writeZipArchive(t, zipPath, "awesome-archive/", files)
+
+	arch, err := LoadArchive(zipPath)
+	if err != nil {
+		t.Fatalf("LoadArchive(zip wrapper) error: %v", err)
+	}
+	assertArchiveLoaded(t, arch, m)
+}
+
+func assertArchiveLoaded(t *testing.T, arch *Archive, want Manifest) {
+	t.Helper()
+	if arch.Manifest.Owner != want.Owner || arch.Manifest.Repo != want.Repo || arch.Manifest.CommitHash != want.CommitHash {
+		t.Fatalf("unexpected manifest metadata: %+v", arch.Manifest)
+	}
+	if len(arch.Articles) != 5 {
+		t.Fatalf("len(Articles) = %d, want 5", len(arch.Articles))
+	}
+	if !strings.Contains(arch.Articles["1-overview"], "Hello world.") {
+		t.Fatalf("unexpected 1-overview content: %q", arch.Articles["1-overview"])
+	}
+	if got := arch.Assets["assets/architecture.png"]; len(got) != 6 {
+		t.Fatalf("unexpected asset bytes: %v", got)
+	}
+	if got := arch.Diagrams["diagrams/1-overview-1.mmd"]; !strings.Contains(got, "flowchart TD") {
+		t.Fatalf("unexpected diagram content: %q", got)
+	}
+}
+
+func TestLoadArchiveValidationErrors(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(m *Manifest, files map[string][]byte)
+		errSub string
+	}{
+		{
+			name: "wrong schema version",
+			mutate: func(m *Manifest, _ map[string][]byte) {
+				m.SchemaVersion = 2
+			},
+			errSub: "schema_version",
+		},
+		{
+			name: "missing owner",
+			mutate: func(m *Manifest, _ map[string][]byte) {
+				m.Owner = ""
+			},
+			errSub: "owner",
+		},
+		{
+			name: "missing repo",
+			mutate: func(m *Manifest, _ map[string][]byte) {
+				m.Repo = ""
+			},
+			errSub: "repo",
+		},
+		{
+			name: "missing title",
+			mutate: func(m *Manifest, _ map[string][]byte) {
+				m.Title = ""
+			},
+			errSub: "title",
+		},
+		{
+			name: "missing deepwiki_url",
+			mutate: func(m *Manifest, _ map[string][]byte) {
+				m.DeepWikiURL = ""
+			},
+			errSub: "deepwiki_url",
+		},
+		{
+			name: "missing github_url",
+			mutate: func(m *Manifest, _ map[string][]byte) {
+				m.GitHubURL = ""
+			},
+			errSub: "github_url",
+		},
+		{
+			name: "missing commit_hash",
+			mutate: func(m *Manifest, _ map[string][]byte) {
+				m.CommitHash = ""
+			},
+			errSub: "commit_hash",
+		},
+		{
+			name: "empty toc",
+			mutate: func(m *Manifest, _ map[string][]byte) {
+				m.TOC = nil
+			},
+			errSub: "toc",
+		},
+		{
+			name: "missing article file",
+			mutate: func(_ *Manifest, files map[string][]byte) {
+				delete(files, "articles/1.2.1-state.md")
+			},
+			errSub: "1.2.1-state.md",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := sampleManifest()
+			files := sampleArchiveFiles(t, m)
+			tc.mutate(&m, files)
+			manifestBytes, err := json.Marshal(m)
+			if err != nil {
+				t.Fatalf("marshal manifest: %v", err)
+			}
+			files["manifest.json"] = manifestBytes
+
+			dir := t.TempDir()
+			writeDirArchive(t, dir, files)
+
+			_, err = LoadArchive(dir)
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.errSub)
+			}
+			if !strings.Contains(err.Error(), tc.errSub) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.errSub)
+			}
+		})
+	}
+}

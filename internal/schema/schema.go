@@ -1,0 +1,173 @@
+package schema
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+)
+
+// Manifest describes the canonical v1 archive manifest.json schema.
+type Manifest struct {
+	SchemaVersion int            `json:"schema_version"`
+	Owner         string         `json:"owner"`
+	Repo          string         `json:"repo"`
+	Title         string         `json:"title"`
+	DeepWikiURL   string         `json:"deepwiki_url"`
+	GitHubURL     string         `json:"github_url"`
+	CommitHash    string         `json:"commit_hash"`
+	ExtractedAt   string         `json:"extracted_at,omitempty"`
+	GeneratedAt   string         `json:"generated_at,omitempty"`
+	TOC           []TocNode      `json:"toc"`
+	Assets        []AssetEntry   `json:"assets,omitempty"`
+	Diagrams      []DiagramEntry `json:"diagrams,omitempty"`
+}
+
+// TocNode represents a single entry in the ordered DeepWiki table of contents.
+type TocNode struct {
+	ID       string    `json:"id"`
+	Title    string    `json:"title"`
+	Slug     string    `json:"slug"`
+	File     string    `json:"file"`
+	Children []TocNode `json:"children"`
+}
+
+// AssetEntry describes a saved image or binary asset in the archive.
+type AssetEntry struct {
+	Path        string `json:"path"`
+	OriginalURL string `json:"original_url,omitempty"`
+	MimeType    string `json:"mime_type,omitempty"`
+}
+
+// DiagramEntry describes a saved plain-text diagram file in the archive.
+type DiagramEntry struct {
+	ArticleSlug string `json:"article_slug"`
+	Index       int    `json:"index"`
+	Format      string `json:"format"`
+	File        string `json:"file"`
+}
+
+// Archive holds the validated manifest and loaded contents of a DeepWiki archive.
+type Archive struct {
+	Manifest Manifest
+	Articles map[string]string // keyed by TocNode.Slug
+	Assets   map[string][]byte // keyed by archive-relative path (e.g. "assets/foo.png")
+	Diagrams map[string]string // keyed by archive-relative path (e.g. "diagrams/1-overview-1.mmd")
+}
+
+// ExpandPath expands a leading ~ or ~/ (or ~\) to the current user's home directory.
+// Spaces, parentheses, and other path characters are preserved verbatim.
+func ExpandPath(p string) (string, error) {
+	if p == "" {
+		return "", nil
+	}
+	if p != "~" && !strings.HasPrefix(p, "~/") && !strings.HasPrefix(p, "~\\") {
+		return p, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve home directory: %w", err)
+	}
+	if p == "~" {
+		return home, nil
+	}
+	return filepath.Join(home, p[2:]), nil
+}
+
+// FlattenTOC returns all TocNode entries in exact depth-first pre-order.
+func FlattenTOC(nodes []TocNode) []TocNode {
+	var out []TocNode
+	var walk func([]TocNode)
+	walk = func(list []TocNode) {
+		for _, n := range list {
+			out = append(out, n)
+			if len(n.Children) > 0 {
+				walk(n.Children)
+			}
+		}
+	}
+	walk(nodes)
+	return out
+}
+
+// BuildIDToSlugMap builds a lookup table from TocNode.ID to TocNode.Slug across the TOC tree.
+func BuildIDToSlugMap(nodes []TocNode) map[string]string {
+	flat := FlattenTOC(nodes)
+	m := make(map[string]string, len(flat))
+	for _, n := range flat {
+		if n.ID != "" {
+			m[n.ID] = n.Slug
+		}
+	}
+	return m
+}
+
+// Validate checks all required manifest fields and TOC invariants.
+func (m *Manifest) Validate() error {
+	if m == nil {
+		return errors.New("manifest is nil")
+	}
+	if m.SchemaVersion != 1 {
+		return fmt.Errorf("unsupported schema_version %d: expected 1", m.SchemaVersion)
+	}
+	required := []struct {
+		name string
+		val  string
+	}{
+		{"owner", m.Owner},
+		{"repo", m.Repo},
+		{"title", m.Title},
+		{"deepwiki_url", m.DeepWikiURL},
+		{"github_url", m.GitHubURL},
+		{"commit_hash", m.CommitHash},
+	}
+	for _, f := range required {
+		if strings.TrimSpace(f.val) == "" {
+			return fmt.Errorf("manifest missing required field %q", f.name)
+		}
+	}
+	if len(m.TOC) == 0 {
+		return errors.New("manifest toc must not be empty")
+	}
+
+	seenSlugs := make(map[string]bool)
+	for _, node := range FlattenTOC(m.TOC) {
+		if strings.TrimSpace(node.ID) == "" {
+			return errors.New("toc node missing required field \"id\"")
+		}
+		if strings.TrimSpace(node.Title) == "" {
+			return fmt.Errorf("toc node %q missing required field \"title\"", node.ID)
+		}
+		if strings.TrimSpace(node.Slug) == "" {
+			return fmt.Errorf("toc node %q missing required field \"slug\"", node.ID)
+		}
+		if strings.TrimSpace(node.File) == "" {
+			return fmt.Errorf("toc node %q missing required field \"file\"", node.ID)
+		}
+		if _, err := cleanArchiveRelPath(node.File); err != nil {
+			return fmt.Errorf("toc node %q has invalid file path %q: %w", node.ID, node.File, err)
+		}
+		if seenSlugs[node.Slug] {
+			return fmt.Errorf("duplicate toc slug %q", node.Slug)
+		}
+		seenSlugs[node.Slug] = true
+	}
+	return nil
+}
+
+func cleanArchiveRelPath(raw string) (string, error) {
+	s := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	if s == "" {
+		return "", errors.New("empty path")
+	}
+	if strings.HasPrefix(s, "/") {
+		return "", errors.New("path must be relative")
+	}
+	cleaned := path.Clean(s)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return "", errors.New("path escapes archive root")
+	}
+	return cleaned, nil
+}

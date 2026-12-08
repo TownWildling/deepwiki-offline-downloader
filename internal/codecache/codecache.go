@@ -1,0 +1,410 @@
+package codecache
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/url"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"deepwiki-site/internal/schema"
+)
+
+const metadataFilename = ".deepwiki-cache.json"
+
+// Mode selects how repository source code is cached locally.
+type Mode string
+
+const (
+	ModeNone  Mode = "none"
+	ModeCited Mode = "cited"
+	ModeFull  Mode = "full"
+)
+
+// Options configures a code cache operation.
+type Options struct {
+	GitHubURL  string
+	CommitHash string
+	CacheRoot  string
+	Mode       Mode
+	Refresh    bool
+	CitedFiles []string
+	Warn       io.Writer
+}
+
+// Result describes the materialized repository cache.
+type Result struct {
+	Mode         Mode
+	CommitHash   string
+	CacheDir     string
+	CitedFiles   map[string]bool
+	AllFiles     []string
+	MissingCited []string
+}
+
+// CacheMetadata is persisted as .deepwiki-cache.json inside each cache directory.
+type CacheMetadata struct {
+	CommitHash string   `json:"commit_hash"`
+	Mode       Mode     `json:"mode"`
+	Complete   bool     `json:"complete"`
+	CitedFiles []string `json:"cited_files"`
+}
+
+var lookPath = exec.LookPath
+
+// Ensure guarantees that a local cache directory exists for opts.GitHubURL at opts.CommitHash
+// matching opts.Mode, reusing complete caches where allowed and cleaning up on failure.
+func Ensure(ctx context.Context, opts Options) (*Result, error) {
+	if opts.Mode == "" || opts.Mode == ModeNone {
+		return &Result{
+			Mode:       ModeNone,
+			CommitHash: opts.CommitHash,
+			CitedFiles: map[string]bool{},
+		}, nil
+	}
+	if opts.Mode != ModeCited && opts.Mode != ModeFull {
+		return nil, fmt.Errorf("unsupported codecache mode %q", opts.Mode)
+	}
+	if strings.TrimSpace(opts.GitHubURL) == "" {
+		return nil, errors.New("codecache: github_url is required")
+	}
+	if strings.TrimSpace(opts.CommitHash) == "" {
+		return nil, errors.New("codecache: commit_hash is required")
+	}
+	if strings.TrimSpace(opts.CacheRoot) == "" {
+		return nil, errors.New("codecache: cache_root is required")
+	}
+
+	gitBin, err := lookPath("git")
+	if err != nil {
+		return nil, missingGitError(err)
+	}
+
+	expandedRoot, err := schema.ExpandPath(opts.CacheRoot)
+	if err != nil {
+		return nil, fmt.Errorf("expand cache root: %w", err)
+	}
+	cacheDir := filepath.Join(expandedRoot, repoCacheKey(opts.GitHubURL), sanitizeSegment(opts.CommitHash))
+	citedFiles := normalizeCitedFiles(opts.CitedFiles)
+
+	if !opts.Refresh {
+		if meta, ok := readMetadata(cacheDir); ok && canReuseCache(meta, opts.Mode, opts.CommitHash, citedFiles, cacheDir) {
+			return buildResult(opts.Mode, opts.CommitHash, cacheDir, citedFiles, opts.Warn)
+		}
+	}
+
+	// Remove any stale, incomplete, or replaced cache directory before cloning.
+	if err := os.RemoveAll(cacheDir); err != nil {
+		return nil, fmt.Errorf("remove old cache dir %q: %w", cacheDir, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(cacheDir), 0o755); err != nil {
+		return nil, fmt.Errorf("create cache parent dir: %w", err)
+	}
+
+	if err := cloneAndCheckout(ctx, gitBin, opts, cacheDir, citedFiles); err != nil {
+		_ = os.RemoveAll(cacheDir)
+		return nil, err
+	}
+
+	res, err := buildResult(opts.Mode, opts.CommitHash, cacheDir, citedFiles, opts.Warn)
+	if err != nil {
+		_ = os.RemoveAll(cacheDir)
+		return nil, err
+	}
+
+	presentCited := make([]string, 0, len(res.CitedFiles))
+	for f := range res.CitedFiles {
+		presentCited = append(presentCited, f)
+	}
+	sort.Strings(presentCited)
+
+	meta := CacheMetadata{
+		CommitHash: opts.CommitHash,
+		Mode:       opts.Mode,
+		Complete:   true,
+		CitedFiles: presentCited,
+	}
+	if err := writeMetadata(cacheDir, meta); err != nil {
+		_ = os.RemoveAll(cacheDir)
+		return nil, err
+	}
+
+	return res, nil
+}
+
+func missingGitError(cause error) error {
+	return fmt.Errorf(
+		"git is required for code caching but was not found in PATH (%w).\n"+
+			"Install git and retry:\n"+
+			"  Linux:   sudo apt install git (Debian/Ubuntu) or sudo dnf install git (Fedora)\n"+
+			"  macOS:   xcode-select --install (or brew install git)\n"+
+			"  Windows: winget install Git.Git (or download from https://git-scm.com/download/win)",
+		cause,
+	)
+}
+
+func canReuseCache(meta CacheMetadata, requestedMode Mode, commitHash string, citedFiles []string, cacheDir string) bool {
+	if !meta.Complete || meta.CommitHash != commitHash {
+		return false
+	}
+	switch requestedMode {
+	case ModeFull:
+		return meta.Mode == ModeFull
+	case ModeCited:
+		if meta.Mode == ModeFull {
+			return true
+		}
+		if meta.Mode != ModeCited {
+			return false
+		}
+		// Reuse cited cache only when every requested cited file is present.
+		for _, f := range citedFiles {
+			info, err := os.Stat(filepath.Join(cacheDir, filepath.FromSlash(f)))
+			if err != nil || info.IsDir() {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func cloneAndCheckout(ctx context.Context, gitBin string, opts Options, cacheDir string, citedFiles []string) error {
+	cloneArgs := []string{"clone"}
+	if opts.Mode == ModeCited {
+		cloneArgs = append(cloneArgs, "--filter=blob:none")
+	}
+	cloneArgs = append(cloneArgs, "--no-checkout", "--", opts.GitHubURL, cacheDir)
+	if err := runGit(ctx, gitBin, "", cloneArgs...); err != nil {
+		return fmt.Errorf("git clone %s: %w", opts.GitHubURL, err)
+	}
+
+	if opts.Mode == ModeCited {
+		if len(citedFiles) == 0 {
+			// Verify commit exists without checking out any files.
+			if err := verifyCommit(ctx, gitBin, cacheDir, opts.CommitHash, true); err != nil {
+				return err
+			}
+			return nil
+		}
+		sparseArgs := append([]string{"sparse-checkout", "set", "--no-cone", "--"}, sparsePatterns(citedFiles)...)
+		if err := runGit(ctx, gitBin, cacheDir, sparseArgs...); err != nil {
+			return fmt.Errorf("git sparse-checkout set: %w", err)
+		}
+	}
+
+	if err := checkoutCommit(ctx, gitBin, cacheDir, opts.CommitHash, opts.Mode == ModeCited); err != nil {
+		return err
+	}
+	return nil
+}
+
+func verifyCommit(ctx context.Context, gitBin, cacheDir, commitHash string, blobless bool) error {
+	if err := runGit(ctx, gitBin, cacheDir, "rev-parse", "--verify", commitHash+"^{commit}"); err == nil {
+		return nil
+	}
+	fetchArgs := []string{"fetch"}
+	if blobless {
+		fetchArgs = append(fetchArgs, "--filter=blob:none")
+	}
+	fetchArgs = append(fetchArgs, "origin", commitHash)
+	if err := runGit(ctx, gitBin, cacheDir, fetchArgs...); err != nil {
+		return fmt.Errorf("commit %s not found: %w", commitHash, err)
+	}
+	return nil
+}
+
+func checkoutCommit(ctx context.Context, gitBin, cacheDir, commitHash string, blobless bool) error {
+	if err := runGit(ctx, gitBin, cacheDir, "checkout", "--detach", commitHash); err == nil {
+		return nil
+	}
+	// Fallback: fetch the specific commit if it was not included in the initial clone refs.
+	fetchArgs := []string{"fetch"}
+	if blobless {
+		fetchArgs = append(fetchArgs, "--filter=blob:none")
+	}
+	fetchArgs = append(fetchArgs, "origin", commitHash)
+	if err := runGit(ctx, gitBin, cacheDir, fetchArgs...); err != nil {
+		return fmt.Errorf("git checkout %s failed: %w", commitHash, err)
+	}
+	if err := runGit(ctx, gitBin, cacheDir, "checkout", "--detach", commitHash); err != nil {
+		return fmt.Errorf("git checkout %s failed: %w", commitHash, err)
+	}
+	return nil
+}
+
+func runGit(ctx context.Context, gitBin, dir string, args ...string) error {
+	cmd := exec.CommandContext(ctx, gitBin, args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	cmd.Stdout = io.Discard
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return fmt.Errorf("%w: %s", err, msg)
+		}
+		return err
+	}
+	return nil
+}
+
+func sparsePatterns(citedFiles []string) []string {
+	patterns := make([]string, len(citedFiles))
+	for i, f := range citedFiles {
+		patterns[i] = "/" + f
+	}
+	return patterns
+}
+
+func buildResult(mode Mode, commitHash, cacheDir string, citedFiles []string, warn io.Writer) (*Result, error) {
+	res := &Result{
+		Mode:       mode,
+		CommitHash: commitHash,
+		CacheDir:   cacheDir,
+		CitedFiles: make(map[string]bool),
+	}
+
+	for _, f := range citedFiles {
+		info, err := os.Stat(filepath.Join(cacheDir, filepath.FromSlash(f)))
+		if err != nil || info.IsDir() {
+			res.MissingCited = append(res.MissingCited, f)
+			if warn != nil {
+				fmt.Fprintf(warn, "warning: cited file %q not found at commit %s\n", f, commitHash)
+			}
+			continue
+		}
+		res.CitedFiles[f] = true
+	}
+
+	allFiles, err := collectWorktreeFiles(cacheDir)
+	if err != nil {
+		return nil, err
+	}
+	res.AllFiles = allFiles
+	return res, nil
+}
+
+func collectWorktreeFiles(cacheDir string) ([]string, error) {
+	var files []string
+	err := filepath.WalkDir(cacheDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if name == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, err := filepath.Rel(cacheDir, p)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if rel == metadataFilename {
+			return nil
+		}
+		files = append(files, rel)
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("walk cache dir: %w", err)
+	}
+	sort.Strings(files)
+	return files, nil
+}
+
+func readMetadata(cacheDir string) (CacheMetadata, bool) {
+	data, err := os.ReadFile(filepath.Join(cacheDir, metadataFilename))
+	if err != nil {
+		return CacheMetadata{}, false
+	}
+	var meta CacheMetadata
+	if err := json.Unmarshal(data, &meta); err != nil {
+		return CacheMetadata{}, false
+	}
+	return meta, true
+}
+
+func writeMetadata(cacheDir string, meta CacheMetadata) error {
+	data, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal cache metadata: %w", err)
+	}
+	data = append(data, '\n')
+	if err := os.WriteFile(filepath.Join(cacheDir, metadataFilename), data, 0o644); err != nil {
+		return fmt.Errorf("write %s: %w", metadataFilename, err)
+	}
+	return nil
+}
+
+func normalizeCitedFiles(files []string) []string {
+	seen := make(map[string]struct{}, len(files))
+	out := make([]string, 0, len(files))
+	for _, raw := range files {
+		s := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+		s = strings.TrimPrefix(s, "/")
+		cleaned := path.Clean(s)
+		if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+			continue
+		}
+		if _, ok := seen[cleaned]; ok {
+			continue
+		}
+		seen[cleaned] = struct{}{}
+		out = append(out, cleaned)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func repoCacheKey(rawURL string) string {
+	sum := sha256.Sum256([]byte(rawURL))
+	shortHash := hex.EncodeToString(sum[:6])
+
+	if u, err := url.Parse(rawURL); err == nil && u.Host != "" {
+		trimmed := strings.TrimSuffix(strings.Trim(u.Path, "/"), ".git")
+		parts := strings.Split(trimmed, "/")
+		if len(parts) >= 2 {
+			owner := sanitizeSegment(parts[len(parts)-2])
+			repo := sanitizeSegment(parts[len(parts)-1])
+			if owner != "" && repo != "" {
+				return fmt.Sprintf("%s_%s_%s", owner, repo, shortHash)
+			}
+		}
+	}
+	base := sanitizeSegment(strings.TrimSuffix(filepath.Base(rawURL), ".git"))
+	if base == "" {
+		base = "repo"
+	}
+	return fmt.Sprintf("%s_%s", base, shortHash)
+}
+
+func sanitizeSegment(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	return strings.Trim(b.String(), "_.")
+}
