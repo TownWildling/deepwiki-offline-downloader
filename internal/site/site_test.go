@@ -47,7 +47,7 @@ func makeTestArchive() *schema.Archive {
 				"",
 				"## Architecture",
 				"",
-				"[../assets/arch.png]",
+				"!" + "[Architecture](../assets/arch.png)",
 				"",
 				"### Data Flow",
 				"",
