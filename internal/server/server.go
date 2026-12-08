@@ -1,0 +1,217 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path"
+	"runtime"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const (
+	defaultHost     = "127.0.0.1"
+	defaultPort     = 8080
+	maxPortAttempts = 100
+	maxPortNumber   = 65535
+	readinessLimit  = 5 * time.Second
+	shutdownTimeout = 5 * time.Second
+)
+
+type Options struct {
+	Dir         string
+	Host        string
+	Port        int
+	NoOpen      bool
+	Out         io.Writer
+	OpenBrowser func(url string) error
+}
+
+func NewHandler(dir string) http.Handler {
+	fs := http.FileServer(http.Dir(dir))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch strings.ToLower(path.Ext(r.URL.Path)) {
+		case ".md":
+			w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+		case ".txt":
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		}
+		fs.ServeHTTP(w, r)
+	})
+}
+
+func Serve(ctx context.Context, opts Options) error {
+	if strings.TrimSpace(opts.Dir) == "" {
+		return errors.New("serve directory is required")
+	}
+	info, err := os.Stat(opts.Dir)
+	if err != nil {
+		return fmt.Errorf("stat serve directory: %w", err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("serve path is not a directory: %s", opts.Dir)
+	}
+
+	host := opts.Host
+	if host == "" {
+		host = defaultHost
+	}
+	port := opts.Port
+	if port <= 0 {
+		port = defaultPort
+	}
+	out := opts.Out
+	if out == nil {
+		out = os.Stdout
+	}
+	openBrowser := opts.OpenBrowser
+	if openBrowser == nil {
+		openBrowser = defaultOpenBrowser
+	}
+
+	ln, boundPort, err := listenWithFallback(host, port)
+	if err != nil {
+		return err
+	}
+
+	activeURL := fmt.Sprintf("http://%s/", net.JoinHostPort(host, strconv.Itoa(boundPort)))
+	if _, err := fmt.Fprintln(out, activeURL); err != nil {
+		_ = ln.Close()
+		return fmt.Errorf("write active url: %w", err)
+	}
+
+	srv := &http.Server{
+		Handler:           NewHandler(opts.Dir),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- srv.Serve(ln)
+	}()
+
+	probeURL := fmt.Sprintf("http://%s/", net.JoinHostPort(probeHost(host), strconv.Itoa(boundPort)))
+	if err := waitForReady(ctx, probeURL, serveErr); err != nil {
+		shutdownErr := shutdownServer(srv, serveErr)
+		if ctx.Err() != nil {
+			return shutdownErr
+		}
+		return err
+	}
+
+	if !opts.NoOpen {
+		_ = openBrowser(activeURL)
+	}
+
+	select {
+	case <-ctx.Done():
+		return shutdownServer(srv, serveErr)
+	case err := <-serveErr:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	}
+}
+
+func listenWithFallback(host string, startPort int) (net.Listener, int, error) {
+	var lastErr error
+	for i := 0; i < maxPortAttempts; i++ {
+		port := startPort + i
+		if port > maxPortNumber {
+			break
+		}
+		addr := net.JoinHostPort(host, strconv.Itoa(port))
+		ln, err := net.Listen("tcp", addr)
+		if err == nil {
+			return ln, port, nil
+		}
+		lastErr = err
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			return nil, 0, fmt.Errorf("listen %s: %w", addr, err)
+		}
+	}
+	return nil, 0, fmt.Errorf("no free port available starting at %s:%d after %d attempts: %w", host, startPort, maxPortAttempts, lastErr)
+}
+
+func probeHost(host string) string {
+	switch host {
+	case "0.0.0.0":
+		return "127.0.0.1"
+	case "::":
+		return "::1"
+	default:
+		return host
+	}
+}
+
+func waitForReady(ctx context.Context, probeURL string, serveErr <-chan error) error {
+	client := &http.Client{Timeout: 500 * time.Millisecond}
+	deadline := time.NewTimer(readinessLimit)
+	defer deadline.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		req, err := http.NewRequestWithContext(ctx, http.MethodHead, probeURL, nil)
+		if err != nil {
+			return err
+		}
+		resp, err := client.Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+			return nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case err := <-serveErr:
+			if err == nil || errors.Is(err, http.ErrServerClosed) {
+				return errors.New("server stopped before becoming ready")
+			}
+			return err
+		case <-deadline.C:
+			return fmt.Errorf("server did not become ready at %s: %w", probeURL, err)
+		case <-ticker.C:
+		}
+	}
+}
+
+func shutdownServer(srv *http.Server, serveErr <-chan error) error {
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		return err
+	}
+	select {
+	case err := <-serveErr:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+	default:
+	}
+	return nil
+}
+
+func defaultOpenBrowser(targetURL string) error {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", targetURL)
+	case "windows":
+		cmd = exec.Command("cmd", "/c", "start", "", targetURL)
+	default:
+		cmd = exec.Command("xdg-open", targetURL)
+	}
+	return cmd.Start()
+}
