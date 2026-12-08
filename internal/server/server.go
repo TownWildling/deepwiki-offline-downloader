@@ -82,12 +82,6 @@ func Serve(ctx context.Context, opts Options) error {
 		return err
 	}
 
-	activeURL := fmt.Sprintf("http://%s/", net.JoinHostPort(host, strconv.Itoa(boundPort)))
-	if _, err := fmt.Fprintln(out, activeURL); err != nil {
-		_ = ln.Close()
-		return fmt.Errorf("write active url: %w", err)
-	}
-
 	srv := &http.Server{
 		Handler:           NewHandler(opts.Dir),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -105,6 +99,12 @@ func Serve(ctx context.Context, opts Options) error {
 			return shutdownErr
 		}
 		return err
+	}
+
+	activeURL := fmt.Sprintf("http://%s/", net.JoinHostPort(host, strconv.Itoa(boundPort)))
+	if _, err := fmt.Fprintln(out, activeURL); err != nil {
+		_ = shutdownServer(srv, serveErr)
+		return fmt.Errorf("write active url: %w", err)
 	}
 
 	if !opts.NoOpen {
@@ -154,7 +154,12 @@ func probeHost(host string) string {
 }
 
 func waitForReady(ctx context.Context, probeURL string, serveErr <-chan error) error {
-	client := &http.Client{Timeout: 500 * time.Millisecond}
+	tr := &http.Transport{DisableKeepAlives: true}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{
+		Transport: tr,
+		Timeout:   500 * time.Millisecond,
+	}
 	deadline := time.NewTimer(readinessLimit)
 	defer deadline.Stop()
 	ticker := time.NewTicker(10 * time.Millisecond)
