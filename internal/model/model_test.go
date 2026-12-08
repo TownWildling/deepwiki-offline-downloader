@@ -1,0 +1,393 @@
+package model
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"deepwiki-site/internal/codecache"
+	"deepwiki-site/internal/schema"
+)
+
+func sampleArchive() *schema.Archive {
+	return &schema.Archive{
+		Manifest: schema.Manifest{
+			SchemaVersion: 1,
+			Owner:         "sindresorhus",
+			Repo:          "awesome",
+			Title:         "sindresorhus/awesome",
+			DeepWikiURL:   "https://deepwiki.com/sindresorhus/awesome",
+			GitHubURL:     "https://github.com/sindresorhus/awesome",
+			CommitHash:    "c4919d35a1b2c3d4e5f60718293a4b5c6d7e8f90",
+			TOC: []schema.TocNode{
+				{
+					ID:    "1",
+					Title: "Overview",
+					Slug:  "1-overview",
+					File:  "articles/1-overview.md",
+					Children: []schema.TocNode{
+						{
+							ID:    "1.1",
+							Title: "Getting Started",
+							Slug:  "1.1-getting-started",
+							File:  "articles/1.1-getting-started.md",
+							Children: []schema.TocNode{
+								{
+									ID:    "1.1.1",
+									Title: "Build Flags",
+									Slug:  "1.1.1-build-flags",
+									File:  "articles/1.1.1-build-flags.md",
+								},
+							},
+						},
+					},
+				},
+				{
+					ID:    "2",
+					Title: "Architecture",
+					Slug:  "2-architecture",
+					File:  "articles/2-architecture.md",
+				},
+			},
+		},
+		Articles: map[string]string{
+			"1-overview": "# Overview\n\n" +
+				"See [Getting Started](#1.1) and [local anchor](#unknown-section).\n\n" +
+				"Inline code `[Getting Started](#1.1)` and `[lib/app.dart:1-2]()` must stay untouched.\n\n" +
+				"Citations: [lib/app.dart:2-4]() and [lib/constants.dart:3]() and [lib/missing.dart:1-5]().\n\n" +
+				"File links: [lib/app.dart](lib/app.dart) and [lib/missing.dart](lib/missing.dart).\n\n" +
+				"[../assets/arch.png]\n\n" +
+				"```mermaid\nflowchart TD\n  A[Start] --> B[End]\n```\n",
+			"1.1-getting-started": "# Getting Started\n\n" +
+				"Back to [Overview](#1) or check [Build Flags](#1.1.1).\n\n" +
+				"Multi-range: [lib/app.dart:2-4,6-10]().\n",
+			"1.1.1-build-flags": "# Build Flags\n\nNo citations here.\n",
+			"2-architecture": "# Architecture\n\n" +
+				"Short link: [const line](lib/constants.dart#L3).\n",
+		},
+		Assets: map[string][]byte{
+			"assets/arch.png": []byte("PNGDATA"),
+		},
+	}
+}
+
+func mustRead(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return string(data)
+}
+
+func mustWrite(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", path, err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func TestBuildModeNone(t *testing.T) {
+	outDir := filepath.Join(t.TempDir(), "site output (v1)")
+	archive := sampleArchive()
+
+	sum, err := Build(Options{
+		Archive: archive,
+		Cache:   nil,
+		OutDir:  outDir,
+	})
+	if err != nil {
+		t.Fatalf("Build(ModeNone) failed: %v", err)
+	}
+
+	if sum.ArticleCount != 4 {
+		t.Fatalf("ArticleCount = %d, want 4", sum.ArticleCount)
+	}
+	// Unique snippets: lib/app.dart L2-L4, L6-L10; lib/constants.dart L3-L3; lib/missing.dart L1-L5
+	if sum.SnippetCount != 4 {
+		t.Fatalf("SnippetCount = %d, want 4", sum.SnippetCount)
+	}
+	if sum.CachedFileCount != 0 {
+		t.Fatalf("CachedFileCount = %d, want 0", sum.CachedFileCount)
+	}
+	if len(sum.MissingCitations) != 0 {
+		t.Fatalf("MissingCitations = %v, want empty", sum.MissingCitations)
+	}
+
+	// Verify llms.txt metadata, exact TOC nesting, no snippets, no code-index.txt.
+	llms := mustRead(t, filepath.Join(outDir, "llms.txt"))
+	for _, want := range []string{
+		"sindresorhus/awesome",
+		"c4919d35a1b2c3d4e5f60718293a4b5c6d7e8f90",
+		"https://github.com/sindresorhus/awesome",
+		"https://deepwiki.com/sindresorhus/awesome",
+		"Code cache: none",
+		"- [Overview](md/1-overview.md)\n" +
+			"  - [Getting Started](md/1.1-getting-started.md)\n" +
+			"    - [Build Flags](md/1.1.1-build-flags.md)\n" +
+			"- [Architecture](md/2-architecture.md)\n",
+	} {
+		if !strings.Contains(llms, want) {
+			t.Errorf("llms.txt missing %q\ngot:\n%s", want, llms)
+		}
+	}
+	if strings.Contains(llms, "snippets/") {
+		t.Errorf("llms.txt must not list snippet links:\n%s", llms)
+	}
+	if strings.Contains(llms, "code-index.txt") {
+		t.Errorf("llms.txt must not link code-index.txt when cache is absent:\n%s", llms)
+	}
+
+	// Verify code-index.txt and code/ do not exist.
+	if _, err := os.Stat(filepath.Join(outDir, "code-index.txt")); !os.IsNotExist(err) {
+		t.Errorf("code-index.txt should not exist in ModeNone")
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "code")); !os.IsNotExist(err) {
+		t.Errorf("code/ directory should not exist in ModeNone")
+	}
+
+	// Verify llms-full.txt has exact DFS TOC order.
+	full := mustRead(t, filepath.Join(outDir, "llms-full.txt"))
+	i1 := strings.Index(full, "Article 1: Overview")
+	i11 := strings.Index(full, "Article 1.1: Getting Started")
+	i111 := strings.Index(full, "Article 1.1.1: Build Flags")
+	i2 := strings.Index(full, "Article 2: Architecture")
+	if !(i1 >= 0 && i1 < i11 && i11 < i111 && i111 < i2) {
+		t.Errorf("llms-full.txt order wrong: %d, %d, %d, %d", i1, i11, i111, i2)
+	}
+
+	// Verify md/1-overview.md rewriting.
+	overview := mustRead(t, filepath.Join(outDir, "md", "1-overview.md"))
+	for _, want := range []string{
+		"See [Getting Started](1.1-getting-started.md) and [local anchor](#unknown-section).",
+		"Inline code `[Getting Started](#1.1)` and `[lib/app.dart:1-2]()` must stay untouched.",
+		"[app.dart L2-4](../snippets/lib/app.dart/L2-L4.md)",
+		"[constants.dart L3](../snippets/lib/constants.dart/L3-L3.md)",
+		"[missing.dart L1-5](../snippets/lib/missing.dart/L1-L5.md)",
+		"[lib/app.dart](lib/app.dart)",
+		"```mermaid\nflowchart TD\n  A[Start] --> B[End]\n```",
+	} {
+		if !strings.Contains(overview, want) {
+			t.Errorf("1-overview.md missing %q\ngot:\n%s", want, overview)
+		}
+	}
+
+	// Verify snippet without cache contains gh CLI command.
+	snip := mustRead(t, filepath.Join(outDir, "snippets", "lib", "app.dart", "L2-L4.md"))
+	wantGH := "gh api repos/sindresorhus/awesome/contents/lib/app.dart?ref=c4919d35a1b2c3d4e5f60718293a4b5c6d7e8f90 --jq .content | base64 -d | sed -n '2,4p'"
+	if !strings.Contains(snip, wantGH) {
+		t.Errorf("snippet missing gh command %q\ngot:\n%s", wantGH, snip)
+	}
+
+	// Verify assets copied.
+	asset := mustRead(t, filepath.Join(outDir, "assets", "arch.png"))
+	if asset != "PNGDATA" {
+		t.Errorf("asset content = %q, want PNGDATA", asset)
+	}
+}
+
+func TestBuildModeCitedWithMissingFile(t *testing.T) {
+	baseDir := t.TempDir()
+	cacheDir := filepath.Join(baseDir, "cache dir (cited)")
+	outDir := filepath.Join(baseDir, "out dir (cited)")
+
+	mustWrite(t, filepath.Join(cacheDir, "lib", "app.dart"), "line1\nline2\nline3\nline4\nline5\nline6\nline7\n")
+	mustWrite(t, filepath.Join(cacheDir, "lib", "constants.dart"), "const a = 1;\nconst b = 2;\nconst c = 3;\n")
+
+	archive := sampleArchive()
+	cache := &codecache.Result{
+		Mode:       codecache.ModeCited,
+		CommitHash: archive.Manifest.CommitHash,
+		CacheDir:   cacheDir,
+		CitedFiles: map[string]bool{
+			"lib/app.dart":       true,
+			"lib/constants.dart": true,
+		},
+		AllFiles:     []string{"lib/app.dart", "lib/constants.dart"},
+		MissingCited: []string{"lib/missing.dart"},
+	}
+
+	sum, err := Build(Options{
+		Archive: archive,
+		Cache:   cache,
+		OutDir:  outDir,
+	})
+	if err != nil {
+		t.Fatalf("Build(ModeCited) failed: %v", err)
+	}
+
+	if sum.CachedFileCount != 2 {
+		t.Fatalf("CachedFileCount = %d, want 2", sum.CachedFileCount)
+	}
+	if len(sum.MissingCitations) != 1 || sum.MissingCitations[0] != "lib/missing.dart" {
+		t.Fatalf("MissingCitations = %v, want [lib/missing.dart]", sum.MissingCitations)
+	}
+
+	// llms.txt links code-index.txt and reports cited cache.
+	llms := mustRead(t, filepath.Join(outDir, "llms.txt"))
+	if !strings.Contains(llms, "Code cache: cited") {
+		t.Errorf("llms.txt missing cited cache status:\n%s", llms)
+	}
+	if !strings.Contains(llms, "code-index.txt") {
+		t.Errorf("llms.txt missing code-index.txt link:\n%s", llms)
+	}
+
+	// File-level link rewrites for present cited file, stays original for missing file.
+	overview := mustRead(t, filepath.Join(outDir, "md", "1-overview.md"))
+	if !strings.Contains(overview, "[lib/app.dart](../code/lib/app.dart)") {
+		t.Errorf("expected cached file link rewrite in 1-overview.md:\n%s", overview)
+	}
+	if !strings.Contains(overview, "[lib/missing.dart](lib/missing.dart)") {
+		t.Errorf("expected missing file link to stay relative path in 1-overview.md:\n%s", overview)
+	}
+
+	// Exact lines extracted into snippet with inferred language.
+	snip := mustRead(t, filepath.Join(outDir, "snippets", "lib", "app.dart", "L2-L4.md"))
+	wantBlock := "```dart\nline2\nline3\nline4\n```"
+	if !strings.Contains(snip, wantBlock) {
+		t.Errorf("snippet L2-L4 mismatch:\ngot:\n%s\nwant block:\n%s", snip, wantBlock)
+	}
+
+	// Clamped range (file has 7 lines, snippet requests 6-10).
+	clamped := mustRead(t, filepath.Join(outDir, "snippets", "lib", "app.dart", "L6-L10.md"))
+	wantClamped := "```dart\nline6\nline7\n```"
+	if !strings.Contains(clamped, wantClamped) {
+		t.Errorf("clamped snippet mismatch:\ngot:\n%s\nwant block:\n%s", clamped, wantClamped)
+	}
+
+	// Missing cited file snippet states not found at commit.
+	missingSnip := mustRead(t, filepath.Join(outDir, "snippets", "lib", "missing.dart", "L1-L5.md"))
+	if !strings.Contains(missingSnip, "not found") || !strings.Contains(missingSnip, archive.Manifest.CommitHash) {
+		t.Errorf("missing snippet should note file not found at commit:\n%s", missingSnip)
+	}
+
+	// code-index.txt lists only cited files without [cited] marker.
+	codeIdx := mustRead(t, filepath.Join(outDir, "code-index.txt"))
+	wantIdx := "code/lib/app.dart\ncode/lib/constants.dart\n"
+	if codeIdx != wantIdx {
+		t.Errorf("code-index.txt = %q, want %q", codeIdx, wantIdx)
+	}
+
+	// Cached files copied to code/.
+	if got := mustRead(t, filepath.Join(outDir, "code", "lib", "constants.dart")); !strings.Contains(got, "const c = 3;") {
+		t.Errorf("copied code/lib/constants.dart unexpected: %q", got)
+	}
+}
+
+func TestBuildModeFull(t *testing.T) {
+	baseDir := t.TempDir()
+	cacheDir := filepath.Join(baseDir, "cache (full build)")
+	outDir := filepath.Join(baseDir, "out (full build)")
+
+	mustWrite(t, filepath.Join(cacheDir, "lib", "app.dart"), "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n")
+	mustWrite(t, filepath.Join(cacheDir, "lib", "constants.dart"), "1\n2\n3\n")
+	mustWrite(t, filepath.Join(cacheDir, "lib", "uncited.dart"), "// uncited\n")
+	mustWrite(t, filepath.Join(cacheDir, "README.md"), "# Repo\n")
+
+	archive := sampleArchive()
+	cache := &codecache.Result{
+		Mode:       codecache.ModeFull,
+		CommitHash: archive.Manifest.CommitHash,
+		CacheDir:   cacheDir,
+		CitedFiles: map[string]bool{
+			"lib/app.dart":       true,
+			"lib/constants.dart": true,
+		},
+		AllFiles:     []string{"README.md", "lib/app.dart", "lib/constants.dart", "lib/uncited.dart"},
+		MissingCited: []string{"lib/missing.dart"},
+	}
+
+	sum, err := Build(Options{
+		Archive: archive,
+		Cache:   cache,
+		OutDir:  outDir,
+	})
+	if err != nil {
+		t.Fatalf("Build(ModeFull) failed: %v", err)
+	}
+
+	if sum.CachedFileCount != 4 {
+		t.Fatalf("CachedFileCount = %d, want 4", sum.CachedFileCount)
+	}
+
+	llms := mustRead(t, filepath.Join(outDir, "llms.txt"))
+	if !strings.Contains(llms, "Code cache: full") {
+		t.Errorf("llms.txt missing full cache status:\n%s", llms)
+	}
+	if !strings.Contains(llms, "code-index.txt") {
+		t.Errorf("llms.txt missing code-index.txt link:\n%s", llms)
+	}
+
+	// Flat code-index.txt lists all files and marks cited files.
+	codeIdx := mustRead(t, filepath.Join(outDir, "code-index.txt"))
+	wantIdx := strings.Join([]string{
+		"code/README.md",
+		"code/lib/app.dart [cited]",
+		"code/lib/constants.dart [cited]",
+		"code/lib/uncited.dart",
+	}, "\n") + "\n"
+	if codeIdx != wantIdx {
+		t.Errorf("code-index.txt =\n%s\nwant:\n%s", codeIdx, wantIdx)
+	}
+
+	// Verify uncited file is copied into code/ and no per-directory index files exist.
+	if got := mustRead(t, filepath.Join(outDir, "code", "lib", "uncited.dart")); got != "// uncited\n" {
+		t.Errorf("uncited.dart content = %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "code", "lib", "code-index.txt")); !os.IsNotExist(err) {
+		t.Errorf("per-directory index file should not exist")
+	}
+}
+
+func TestBuildSafeFenceAndValidation(t *testing.T) {
+	baseDir := t.TempDir()
+	cacheDir := filepath.Join(baseDir, "cache")
+	outDir := filepath.Join(baseDir, "out")
+
+	// Source containing triple backticks should use a 4-backtick fence.
+	mustWrite(t, filepath.Join(cacheDir, "docs", "guide.md"), "intro\n```go\nfmt.Println()\n```\nend\n")
+
+	archive := &schema.Archive{
+		Manifest: schema.Manifest{
+			SchemaVersion: 1,
+			Owner:         "o",
+			Repo:          "r",
+			Title:         "o/r",
+			DeepWikiURL:   "https://deepwiki.com/o/r",
+			GitHubURL:     "https://github.com/o/r",
+			CommitHash:    "abcdef1",
+			TOC: []schema.TocNode{
+				{ID: "1", Title: "Intro", Slug: "1-intro", File: "articles/1-intro.md"},
+			},
+		},
+		Articles: map[string]string{
+			"1-intro": "Check [docs/guide.md:2-4]().\n",
+		},
+	}
+	cache := &codecache.Result{
+		Mode:       codecache.ModeCited,
+		CommitHash: "abcdef1",
+		CacheDir:   cacheDir,
+		CitedFiles: map[string]bool{"docs/guide.md": true},
+		AllFiles:   []string{"docs/guide.md"},
+	}
+
+	if _, err := Build(Options{Archive: archive, Cache: cache, OutDir: outDir}); err != nil {
+		t.Fatalf("Build failed: %v", err)
+	}
+	snip := mustRead(t, filepath.Join(outDir, "snippets", "docs", "guide.md", "L2-L4.md"))
+	if !strings.Contains(snip, "````markdown\n```go\nfmt.Println()\n```\n````") {
+		t.Errorf("expected 4-backtick fence for markdown containing triple backticks:\n%s", snip)
+	}
+
+	if _, err := Build(Options{Archive: nil, OutDir: outDir}); err == nil {
+		t.Errorf("expected error for nil archive")
+	}
+	if _, err := Build(Options{Archive: archive, OutDir: ""}); err == nil {
+		t.Errorf("expected error for empty OutDir")
+	}
+}
