@@ -1023,3 +1023,82 @@ pre,
     display: none;
   }
 }
+
+/* Multi-wiki catalog */
+.dw-catalog-main {
+  max-width: 1020px;
+  margin: 0 auto;
+  padding: 36px 24px 64px;
+}
+
+.dw-catalog-intro {
+  margin-bottom: 24px;
+}
+
+.dw-catalog-intro h1 {
+  margin: 0 0 6px;
+  font-size: 26px;
+  color: var(--fg-strong);
+}
+
+.dw-catalog-intro p {
+  margin: 0;
+  color: var(--fg-muted);
+  font-size: 14px;
+}
+
+.dw-catalog-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 16px;
+}
+
+.dw-catalog-card {
+  background-color: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.dw-catalog-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.dw-catalog-title {
+  color: var(--fg-strong);
+  font-size: 16px;
+  font-weight: 600;
+  text-decoration: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dw-catalog-title:hover {
+  color: var(--link);
+}
+
+.dw-catalog-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--fg-muted);
+}
+
+.dw-catalog-cached {
+  color: var(--link);
+}
+
+.dw-catalog-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: auto;
+}

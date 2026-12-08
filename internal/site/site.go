@@ -32,10 +32,11 @@ import (
 
 // Options configures static human-facing HTML site generation.
 type Options struct {
-	Archive  *schema.Archive
-	Cache    *codecache.Result
-	OutDir   string
-	BasePath string
+	Archive    *schema.Archive
+	Cache      *codecache.Result
+	OutDir     string
+	BasePath   string
+	LibraryURL string
 }
 
 type searchEntry struct {
@@ -146,6 +147,7 @@ func Build(opts Options) error {
 				GitHubURL:      manifest.GitHubURL,
 				DeepWikiURL:    manifest.DeepWikiURL,
 				BasePath:       basePath,
+				LibraryURL:     opts.LibraryURL,
 				FirstURL:       firstURL,
 				CodeURL:        codeURL,
 				HasCodeCache:   hasCodeCache,
@@ -209,6 +211,7 @@ func Build(opts Options) error {
 			GitHubURL:      manifest.GitHubURL,
 			DeepWikiURL:    manifest.DeepWikiURL,
 			BasePath:       basePath,
+			LibraryURL:     opts.LibraryURL,
 			FirstURL:       firstURL,
 			CodeURL:        codeURL,
 			HasCodeCache:   hasCodeCache,

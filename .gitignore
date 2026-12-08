@@ -1,4 +1,7 @@
 dist/
+bin/
+archives/*
+!archives/.gitkeep
 /deepwiki-site
 /deepwiki-site.exe
 *.test

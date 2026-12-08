@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -13,18 +14,18 @@ import (
 	"deepwiki-site/internal/schema"
 )
 
-func createSampleArchiveDir(t *testing.T, root, githubURL, commit string) string {
+func createSampleArchiveDir(t *testing.T, root, owner, repo, githubURL, commit string) string {
 	t.Helper()
-	archDir := filepath.Join(root, "archive (v1)")
+	archDir := filepath.Join(root, owner+"-"+repo+" (v1)")
 	if err := os.MkdirAll(filepath.Join(archDir, "articles"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	manifest := schema.Manifest{
 		SchemaVersion: 1,
-		Owner:         "acme",
-		Repo:          "demo",
-		Title:         "acme/demo",
-		DeepWikiURL:   "https://deepwiki.com/acme/demo",
+		Owner:         owner,
+		Repo:          repo,
+		Title:         owner + "/" + repo,
+		DeepWikiURL:   "https://deepwiki.com/" + owner + "/" + repo,
 		GitHubURL:     githubURL,
 		CommitHash:    commit,
 		TOC: []schema.TocNode{
@@ -48,6 +49,58 @@ func createSampleArchiveDir(t *testing.T, root, githubURL, commit string) string
 		t.Fatal(err)
 	}
 	return archDir
+}
+
+func createSampleArchiveZip(t *testing.T, zipPath, owner, repo, githubURL, commit string) string {
+	t.Helper()
+	f, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+
+	manifest := schema.Manifest{
+		SchemaVersion: 1,
+		Owner:         owner,
+		Repo:          repo,
+		Title:         owner + "/" + repo,
+		DeepWikiURL:   "https://deepwiki.com/" + owner + "/" + repo,
+		GitHubURL:     githubURL,
+		CommitHash:    commit,
+		TOC: []schema.TocNode{
+			{
+				ID:    "1",
+				Title: "Overview",
+				Slug:  "1-overview",
+				File:  "articles/1-overview.md",
+			},
+		},
+	}
+	mBytes, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := zw.Create("manifest.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(mBytes); err != nil {
+		t.Fatal(err)
+	}
+	w2, err := zw.Create("articles/1-overview.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w2.Write([]byte("# Overview\n\nHello from zip.\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return zipPath
 }
 
 func createLocalGitRepo(t *testing.T, root string) (string, string) {
@@ -105,15 +158,15 @@ func TestHelpFlags(t *testing.T) {
 	}
 }
 
-func TestBuildNoCacheAndFlagsAfterPositional(t *testing.T) {
+func TestBuildSingleAndFlagsAfterPositional(t *testing.T) {
 	tmp := t.TempDir()
-	archDir := createSampleArchiveDir(t, tmp, "https://github.com/acme/demo", "abc1234567890")
+	archDir := createSampleArchiveDir(t, tmp, "acme", "demo", "https://github.com/acme/demo", "abc1234567890")
 	outDir := filepath.Join(tmp, "dist (out)")
 
 	var out, errBuf bytes.Buffer
-	err := run(context.Background(), []string{"build", archDir, "-o", outDir, "--base-path", "/docs"}, &out, &errBuf)
+	err := run(context.Background(), []string{"build", archDir, "--single", "-o", outDir, "--base-path", "/docs"}, &out, &errBuf)
 	if err != nil {
-		t.Fatalf("build failed: %v\nstderr: %s", err, errBuf.String())
+		t.Fatalf("build --single failed: %v\nstderr: %s", err, errBuf.String())
 	}
 
 	for _, rel := range []string{
@@ -135,10 +188,82 @@ func TestBuildNoCacheAndFlagsAfterPositional(t *testing.T) {
 	}
 }
 
+func TestBuildMultiWikiDropInDirectory(t *testing.T) {
+	tmp := t.TempDir()
+	dropDir := filepath.Join(tmp, "archives")
+	if err := os.MkdirAll(dropDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	createSampleArchiveDir(t, dropDir, "acme", "alpha", "https://github.com/acme/alpha", "1111111111111")
+	createSampleArchiveZip(t, filepath.Join(dropDir, "beta-repo.zip"), "sindresorhus", "awesome", "https://github.com/sindresorhus/awesome", "c4919d35")
+	// Dotfiles like .gitkeep must be ignored.
+	if err := os.WriteFile(filepath.Join(dropDir, ".gitkeep"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	outDir := filepath.Join(tmp, "dist")
+	var out, errBuf bytes.Buffer
+	if err := run(context.Background(), []string{"build", dropDir, "-o", outDir}, &out, &errBuf); err != nil {
+		t.Fatalf("library build failed: %v\nstderr: %s", err, errBuf.String())
+	}
+
+	for _, rel := range []string{
+		"index.html",
+		"llms.txt",
+		"assets/style.css",
+		"acme/alpha/index.html",
+		"acme/alpha/wiki/1-overview/index.html",
+		"acme/alpha/site-meta.json",
+		"sindresorhus/awesome/index.html",
+		"sindresorhus/awesome/wiki/1-overview/index.html",
+		"sindresorhus/awesome/site-meta.json",
+	} {
+		if _, err := os.Stat(filepath.Join(outDir, filepath.FromSlash(rel))); err != nil {
+			t.Errorf("expected library output %s: %v", rel, err)
+		}
+	}
+
+	catalogHTML, err := os.ReadFile(filepath.Join(outDir, "index.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	htmlStr := string(catalogHTML)
+	for _, want := range []string{"acme/alpha", "sindresorhus/awesome", `href="/acme/alpha/"`, `href="/sindresorhus/awesome/"`} {
+		if !strings.Contains(htmlStr, want) {
+			t.Errorf("catalog index.html missing %q", want)
+		}
+	}
+
+	wikiHTML, err := os.ReadFile(filepath.Join(outDir, "sindresorhus", "awesome", "wiki", "1-overview", "index.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(wikiHTML), `href="/"`) {
+		t.Errorf("expected Library link back to root in wiki header")
+	}
+
+	rootLLMs, err := os.ReadFile(filepath.Join(outDir, "llms.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rootLLMs), "sindresorhus/awesome/llms.txt") || !strings.Contains(string(rootLLMs), "acme/alpha/llms.txt") {
+		t.Errorf("root llms.txt missing wiki entries: %s", string(rootLLMs))
+	}
+}
+
+func TestBuildEmptyDropInDirReturnsHelpfulError(t *testing.T) {
+	tmp := t.TempDir()
+	var out, errBuf bytes.Buffer
+	err := run(context.Background(), []string{"build", tmp, "-o", filepath.Join(tmp, "out")}, &out, &errBuf)
+	if err == nil {
+		t.Fatalf("expected error for empty archive folder")
+	}
+}
+
 func TestBuildFullCodeOverridesCode(t *testing.T) {
 	tmp := t.TempDir()
 	repoDir, sha := createLocalGitRepo(t, tmp)
-	archDir := createSampleArchiveDir(t, tmp, repoDir, sha)
+	archDir := createSampleArchiveDir(t, tmp, "acme", "demo", repoDir, sha)
 	outDir := filepath.Join(tmp, "out-full")
 	cacheDir := filepath.Join(tmp, "cache (dir)")
 
@@ -156,7 +281,7 @@ func TestBuildFullCodeOverridesCode(t *testing.T) {
 	if !strings.Contains(out.String(), "Code cache: full") {
 		t.Fatalf("expected full code cache mode, got: %s", out.String())
 	}
-	codeIdxBytes, err := os.ReadFile(filepath.Join(outDir, "code-index.txt"))
+	codeIdxBytes, err := os.ReadFile(filepath.Join(outDir, "acme", "demo", "code-index.txt"))
 	if err != nil {
 		t.Fatalf("read code-index.txt: %v", err)
 	}

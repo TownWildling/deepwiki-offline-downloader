@@ -31,6 +31,7 @@ type pageBaseData struct {
 	GitHubURL      string
 	DeepWikiURL    string
 	BasePath       string
+	LibraryURL     string
 	FirstURL       string
 	CodeURL        string
 	HasCodeCache   bool
@@ -132,6 +133,9 @@ const sharedTemplates = `{{define "head"}}
 <header class="dw-header">
   <div class="dw-header-left">
     <button type="button" class="dw-menu-btn" id="dw-sidebar-toggle" aria-label="Toggle navigation" aria-expanded="false">&#9776;</button>
+    {{- if .LibraryURL}}
+    <a class="dw-header-link dw-library-link" href="{{.LibraryURL}}" title="All offline wikis">Library</a>
+    {{- end}}
     <a class="dw-brand" href="{{.FirstURL}}">{{.SiteTitle}}</a>
     <span class="dw-commit" title="Commit {{.CommitHash}}">{{.ShortCommit}}</span>
   </div>

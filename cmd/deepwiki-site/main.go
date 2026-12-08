@@ -8,7 +8,9 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 
@@ -20,7 +22,7 @@ import (
 	"deepwiki-site/internal/site"
 )
 
-const version = "0.1.1"
+const version = "0.2.0"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -73,10 +75,10 @@ Usage:
   deepwiki-site <command> [flags] [arguments]
 
 Commands:
-  build <archive>    Build a static human site and model layer from a directory or .zip archive
-  serve <directory>  Serve a built static site over local HTTP
-  version            Print the version
-  help [command]     Show help for a command
+  build [archive...]   Build one or more archives into a static library (default "./archives")
+  serve [directory]    Serve a built static site or library over local HTTP (default "./dist")
+  version              Print the version
+  help [command]       Show help for a command
 
 Run "deepwiki-site <command> --help" for command flags.
 `, version)
@@ -84,28 +86,34 @@ Run "deepwiki-site <command> --help" for command flags.
 
 func printBuildUsage(w io.Writer) {
 	fmt.Fprint(w, `Usage:
-  deepwiki-site build <archive> [flags]
+  deepwiki-site build [archive...] [flags]
 
 Arguments:
-  <archive>          Path to a DeepWiki archive directory or .zip file (supports ~)
+  [archive...]             Paths to .zip archives, unpacked archive dirs, or folders of archives
+                           (default "./archives", supports ~)
 
 Flags:
   -o, --output <dir>       Output directory (default "./dist")
+  --single                 Build one archive directly at the output root instead of <out>/<owner>/<repo>/
   --code                   Cache cited repository source files via git sparse checkout
   --full-code              Cache the full repository at the archived commit (overrides --code)
   --refresh                Re-fetch the code cache even if a cached checkout already exists
-  --base-path <path>       URL base path prefix for subpath hosting (e.g. "/docs/my-repo")
+  --base-path <path>       URL base path prefix for subpath hosting (e.g. "/docs")
   --cache-dir <dir>        Override the local repository cache directory
+  --serve                  Start the local HTTP preview server after building
+  --host <addr>            Bind host when using --serve (default "127.0.0.1")
+  --port <num>             Bind port when using --serve (default 8000)
+  --no-open                Do not open the browser when using --serve
   -h, --help               Show this help message
 `)
 }
 
 func printServeUsage(w io.Writer) {
 	fmt.Fprint(w, `Usage:
-  deepwiki-site serve <directory> [flags]
+  deepwiki-site serve [directory] [flags]
 
 Arguments:
-  <directory>        Built site directory to serve (supports ~)
+  [directory]        Built site or library directory to serve (default "./dist", supports ~)
 
 Flags:
   --host <addr>      Bind host address (default "127.0.0.1")
@@ -128,19 +136,29 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 
 	var (
 		outDir    string
+		single    bool
 		codeFlag  bool
 		fullCode  bool
 		refresh   bool
 		basePath  string
 		cacheRoot string
+		serveNow  bool
+		host      string
+		port      int
+		noOpen    bool
 	)
 	fs.StringVar(&outDir, "o", "./dist", "output directory")
 	fs.StringVar(&outDir, "output", "./dist", "output directory")
+	fs.BoolVar(&single, "single", false, "build a single archive at the output root")
 	fs.BoolVar(&codeFlag, "code", false, "cache cited source files")
 	fs.BoolVar(&fullCode, "full-code", false, "cache full repository")
 	fs.BoolVar(&refresh, "refresh", false, "re-fetch code cache")
 	fs.StringVar(&basePath, "base-path", "", "URL base path prefix")
 	fs.StringVar(&cacheRoot, "cache-dir", "", "override code cache root")
+	fs.BoolVar(&serveNow, "serve", false, "start local server after building")
+	fs.StringVar(&host, "host", "127.0.0.1", "bind host")
+	fs.IntVar(&port, "port", 8000, "bind port")
+	fs.BoolVar(&noOpen, "no-open", false, "do not open browser")
 
 	reordered := reorderArgs(rawArgs, map[string]bool{
 		"-o":          true,
@@ -150,6 +168,10 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 		"-base-path":  true,
 		"--cache-dir": true,
 		"-cache-dir":  true,
+		"--host":      true,
+		"-host":       true,
+		"--port":      true,
+		"-port":       true,
 	})
 	if err := fs.Parse(reordered); err != nil {
 		printBuildUsage(stderr)
@@ -157,23 +179,23 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 	}
 
 	positional := fs.Args()
-	if len(positional) != 1 {
-		printBuildUsage(stderr)
-		return errors.New("build requires exactly one <archive> path")
+	usedDefaultDir := false
+	if len(positional) == 0 {
+		positional = []string{"./archives"}
+		usedDefaultDir = true
 	}
 
-	archivePath, err := schema.ExpandPath(positional[0])
+	archivePaths, err := discoverArchives(positional, usedDefaultDir)
 	if err != nil {
-		return fmt.Errorf("expand archive path: %w", err)
+		return err
 	}
+	if single && len(archivePaths) != 1 {
+		return fmt.Errorf("--single requires exactly one archive, found %d", len(archivePaths))
+	}
+
 	expandedOutDir, err := schema.ExpandPath(outDir)
 	if err != nil {
 		return fmt.Errorf("expand output directory: %w", err)
-	}
-
-	archive, err := schema.LoadArchive(archivePath)
-	if err != nil {
-		return fmt.Errorf("load archive: %w", err)
 	}
 
 	cacheMode := codecache.ModeNone
@@ -191,46 +213,161 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 		cacheRoot = filepath.Join(userCache, "deepwiki-site", "repos")
 	}
 
-	citedFiles := citation.CollectCitedFiles(archive.Articles)
-	cacheRes, err := codecache.Ensure(ctx, codecache.Options{
-		GitHubURL:  archive.Manifest.GitHubURL,
-		CommitHash: archive.Manifest.CommitHash,
-		CacheRoot:  cacheRoot,
-		Mode:       cacheMode,
-		Refresh:    refresh,
-		CitedFiles: citedFiles,
-		Warn:       stderr,
-	})
-	if err != nil {
-		return err
+	cleanBase := cleanBasePath(basePath)
+	for _, archivePath := range archivePaths {
+		archive, err := schema.LoadArchive(archivePath)
+		if err != nil {
+			return fmt.Errorf("load archive %s: %w", archivePath, err)
+		}
+
+		citedFiles := citation.CollectCitedFiles(archive.Articles)
+		cacheRes, err := codecache.Ensure(ctx, codecache.Options{
+			GitHubURL:  archive.Manifest.GitHubURL,
+			CommitHash: archive.Manifest.CommitHash,
+			CacheRoot:  cacheRoot,
+			Mode:       cacheMode,
+			Refresh:    refresh,
+			CitedFiles: citedFiles,
+			Warn:       stderr,
+		})
+		if err != nil {
+			return err
+		}
+
+		targetDir := expandedOutDir
+		wikiBasePath := cleanBase
+		libraryURL := ""
+		relPath := ""
+		if !single {
+			relPath = archive.Manifest.Owner + "/" + archive.Manifest.Repo
+			targetDir = filepath.Join(expandedOutDir, archive.Manifest.Owner, archive.Manifest.Repo)
+			wikiBasePath = cleanBase + "/" + relPath
+			libraryURL = cleanBase + "/"
+		}
+
+		summary, err := model.Build(model.Options{
+			Archive: archive,
+			Cache:   cacheRes,
+			OutDir:  targetDir,
+		})
+		if err != nil {
+			return fmt.Errorf("build model layer for %s: %w", archive.Manifest.Title, err)
+		}
+
+		if err := site.Build(site.Options{
+			Archive:    archive,
+			Cache:      cacheRes,
+			OutDir:     targetDir,
+			BasePath:   wikiBasePath,
+			LibraryURL: libraryURL,
+		}); err != nil {
+			return fmt.Errorf("build human site for %s: %w", archive.Manifest.Title, err)
+		}
+
+		if !single {
+			if err := site.WriteSiteMeta(targetDir, site.SiteMeta{
+				Owner:        archive.Manifest.Owner,
+				Repo:         archive.Manifest.Repo,
+				Title:        archive.Manifest.Title,
+				CommitHash:   archive.Manifest.CommitHash,
+				ShortCommit:  shortCommit(archive.Manifest.CommitHash),
+				GitHubURL:    archive.Manifest.GitHubURL,
+				DeepWikiURL:  archive.Manifest.DeepWikiURL,
+				ArticleCount: summary.ArticleCount,
+				SnippetCount: summary.SnippetCount,
+				CodeCache:    string(cacheRes.Mode),
+				CachedFiles:  summary.CachedFileCount,
+				RelPath:      relPath,
+			}); err != nil {
+				return fmt.Errorf("write site metadata for %s: %w", archive.Manifest.Title, err)
+			}
+		}
+
+		fmt.Fprintf(stdout, "Built %s (%s) -> %s\n", archive.Manifest.Title, shortCommit(archive.Manifest.CommitHash), targetDir)
+		fmt.Fprintf(stdout, "  Articles: %d | Snippets: %d | Code cache: %s (%d files)\n",
+			summary.ArticleCount, summary.SnippetCount, cacheRes.Mode, summary.CachedFileCount)
+		if len(summary.MissingCitations) > 0 {
+			fmt.Fprintf(stderr, "warning: %d cited file(s) missing at commit %s\n",
+				len(summary.MissingCitations), shortCommit(archive.Manifest.CommitHash))
+		}
 	}
 
-	summary, err := model.Build(model.Options{
-		Archive: archive,
-		Cache:   cacheRes,
-		OutDir:  expandedOutDir,
-	})
-	if err != nil {
-		return fmt.Errorf("build model layer: %w", err)
+	if !single {
+		metas, err := site.BuildCatalog(site.CatalogOptions{
+			OutDir:   expandedOutDir,
+			BasePath: cleanBase,
+		})
+		if err != nil {
+			return fmt.Errorf("build library catalog: %w", err)
+		}
+		fmt.Fprintf(stdout, "Updated library catalog (%d wiki(s)) -> %s\n", len(metas), expandedOutDir)
 	}
 
-	if err := site.Build(site.Options{
-		Archive:  archive,
-		Cache:    cacheRes,
-		OutDir:   expandedOutDir,
-		BasePath: basePath,
-	}); err != nil {
-		return fmt.Errorf("build human site: %w", err)
-	}
-
-	fmt.Fprintf(stdout, "Built %s (%s) -> %s\n", archive.Manifest.Title, shortCommit(archive.Manifest.CommitHash), expandedOutDir)
-	fmt.Fprintf(stdout, "  Articles: %d | Snippets: %d | Code cache: %s (%d files)\n",
-		summary.ArticleCount, summary.SnippetCount, cacheRes.Mode, summary.CachedFileCount)
-	if len(summary.MissingCitations) > 0 {
-		fmt.Fprintf(stderr, "warning: %d cited file(s) missing at commit %s\n",
-			len(summary.MissingCitations), shortCommit(archive.Manifest.CommitHash))
+	if serveNow {
+		return server.Serve(ctx, server.Options{
+			Dir:    expandedOutDir,
+			Host:   host,
+			Port:   port,
+			NoOpen: noOpen,
+			Out:    stdout,
+		})
 	}
 	return nil
+}
+
+func discoverArchives(inputs []string, usedDefaultDir bool) ([]string, error) {
+	var found []string
+	for _, raw := range inputs {
+		expanded, err := schema.ExpandPath(raw)
+		if err != nil {
+			return nil, fmt.Errorf("expand archive path %q: %w", raw, err)
+		}
+		info, err := os.Stat(expanded)
+		if err != nil {
+			if usedDefaultDir && errors.Is(err, os.ErrNotExist) {
+				return nil, errors.New("no archives directory found at ./archives; drop .zip files into ./archives or pass an archive path")
+			}
+			return nil, fmt.Errorf("stat archive %q: %w", expanded, err)
+		}
+		if !info.IsDir() {
+			found = append(found, expanded)
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(expanded, "manifest.json")); err == nil {
+			found = append(found, expanded)
+			continue
+		}
+		entries, err := os.ReadDir(expanded)
+		if err != nil {
+			return nil, fmt.Errorf("read archives directory %q: %w", expanded, err)
+		}
+		var dirMatches []string
+		for _, e := range entries {
+			name := e.Name()
+			if strings.HasPrefix(name, ".") {
+				continue
+			}
+			full := filepath.Join(expanded, name)
+			if e.IsDir() {
+				if _, err := os.Stat(filepath.Join(full, "manifest.json")); err == nil {
+					dirMatches = append(dirMatches, full)
+				}
+				continue
+			}
+			if strings.EqualFold(filepath.Ext(name), ".zip") {
+				dirMatches = append(dirMatches, full)
+			}
+		}
+		sort.Strings(dirMatches)
+		found = append(found, dirMatches...)
+	}
+	if len(found) == 0 {
+		if usedDefaultDir {
+			return nil, errors.New("no .zip archives found in ./archives; drop DeepWiki .zip files into ./archives or pass an archive path")
+		}
+		return nil, errors.New("no DeepWiki archives found in the provided path(s)")
+	}
+	return found, nil
 }
 
 func runServe(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) error {
@@ -265,12 +402,16 @@ func runServe(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 	}
 
 	positional := fs.Args()
-	if len(positional) != 1 {
+	if len(positional) > 1 {
 		printServeUsage(stderr)
-		return errors.New("serve requires exactly one <directory> path")
+		return errors.New("serve accepts at most one <directory> path")
+	}
+	dirArg := "./dist"
+	if len(positional) == 1 {
+		dirArg = positional[0]
 	}
 
-	serveDir, err := schema.ExpandPath(positional[0])
+	serveDir, err := schema.ExpandPath(dirArg)
 	if err != nil {
 		return fmt.Errorf("expand serve directory: %w", err)
 	}
@@ -305,6 +446,22 @@ func reorderArgs(args []string, takesValue map[string]bool) []string {
 		pos = append(pos, a)
 	}
 	return append(flags, pos...)
+}
+
+func cleanBasePath(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "/" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "\\", "/")
+	if !strings.HasPrefix(s, "/") {
+		s = "/" + s
+	}
+	s = path.Clean(s)
+	if s == "/" || s == "." {
+		return ""
+	}
+	return strings.TrimRight(s, "/")
 }
 
 func shortCommit(h string) string {
