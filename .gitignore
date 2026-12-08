@@ -1,0 +1,6 @@
+dist/
+/deepwiki-site
+/deepwiki-site.exe
+*.test
+coverage.out
+.DS_Store
