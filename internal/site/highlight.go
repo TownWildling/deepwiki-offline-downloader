@@ -1,0 +1,276 @@
+package site
+
+import (
+	"bytes"
+	"fmt"
+	"html"
+	"strings"
+
+	"github.com/alecthomas/chroma/v2"
+	chromahtml "github.com/alecthomas/chroma/v2/formatters/html"
+	"github.com/alecthomas/chroma/v2/lexers"
+	"github.com/alecthomas/chroma/v2/styles"
+	"github.com/yuin/goldmark/ast"
+	"github.com/yuin/goldmark/renderer"
+	"github.com/yuin/goldmark/util"
+)
+
+// generateChromaCSS emits both dark (github-dark) and light (github) Chroma token CSS
+// scoped under .dark and .light selectors.
+func generateChromaCSS() (string, error) {
+	fmttr := chromahtml.New(chromahtml.WithClasses(true))
+
+	darkStyle := styles.Get("github-dark")
+	if darkStyle == nil {
+		darkStyle = styles.Fallback
+	}
+	var darkBuf bytes.Buffer
+	if err := fmttr.WriteCSS(&darkBuf, darkStyle); err != nil {
+		return "", fmt.Errorf("write dark chroma css: %w", err)
+	}
+
+	lightStyle := styles.Get("github")
+	if lightStyle == nil {
+		lightStyle = styles.Fallback
+	}
+	var lightBuf bytes.Buffer
+	if err := fmttr.WriteCSS(&lightBuf, lightStyle); err != nil {
+		return "", fmt.Errorf("write light chroma css: %w", err)
+	}
+
+	var out strings.Builder
+	out.WriteString("/* Chroma syntax highlighting: github-dark (.dark) and github (.light) */\n")
+	out.WriteString(scopeChromaCSS(darkBuf.String(), ".dark"))
+	out.WriteByte('\n')
+	out.WriteString(scopeChromaCSS(lightBuf.String(), ".light"))
+	out.WriteString("\n.dark .chroma { background-color: var(--code-bg); color: var(--fg); }\n")
+	out.WriteString(".light .chroma { background-color: var(--code-bg); color: var(--fg); }\n")
+	return out.String(), nil
+}
+
+func scopeChromaCSS(raw, prefix string) string {
+	var b strings.Builder
+	for _, line := range strings.Split(raw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		rest := trimmed
+		if strings.HasPrefix(rest, "/*") {
+			if idx := strings.Index(rest, "*/"); idx != -1 {
+				rest = strings.TrimSpace(rest[idx+2:])
+			}
+		}
+		braceIdx := strings.IndexByte(rest, '{')
+		if braceIdx == -1 {
+			b.WriteString(trimmed)
+			b.WriteByte('\n')
+			continue
+		}
+		selectors := strings.Split(rest[:braceIdx], ",")
+		for i, sel := range selectors {
+			selectors[i] = prefix + " " + strings.TrimSpace(sel)
+		}
+		b.WriteString(strings.Join(selectors, ", "))
+		b.WriteByte(' ')
+		b.WriteString(rest[braceIdx:])
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// highlightCodeBlock syntax-highlights a fenced code block using Chroma CSS classes.
+func highlightCodeBlock(code, lang string) (string, string) {
+	lexer := lexers.Get(strings.TrimSpace(lang))
+	if lexer == nil {
+		lexer = lexers.Fallback
+	}
+	lexer = chroma.Coalesce(lexer)
+
+	langName := ""
+	if cfg := lexer.Config(); cfg != nil {
+		langName = cfg.Name
+	}
+
+	iter, err := lexer.Tokenise(nil, code)
+	if err != nil {
+		return "<pre class=\"chroma\"><code>" + html.EscapeString(code) + "</code></pre>", langName
+	}
+	formatter := chromahtml.New(chromahtml.WithClasses(true))
+	var buf bytes.Buffer
+	if err := formatter.Format(&buf, styles.Fallback, iter); err != nil {
+		return "<pre class=\"chroma\"><code>" + html.EscapeString(code) + "</code></pre>", langName
+	}
+	return buf.String(), langName
+}
+
+// highlightFileLines highlights a source file into per-line HTML fragments using Chroma classes.
+func highlightFileLines(filePath, content string) (langName string, lines []string) {
+	lexer := lexers.Match(filePath)
+	if lexer == nil {
+		lexer = lexers.Analyse(content)
+	}
+	if lexer == nil {
+		lexer = lexers.Fallback
+	}
+	lexer = chroma.Coalesce(lexer)
+	if cfg := lexer.Config(); cfg != nil && cfg.Name != "" {
+		langName = cfg.Name
+	} else {
+		langName = "Plain Text"
+	}
+
+	// Avoid excessive tokenization cost on very large files.
+	const maxHighlightBytes = 512 * 1024
+	if len(content) > maxHighlightBytes {
+		rawLines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+		out := make([]string, len(rawLines))
+		for i, l := range rawLines {
+			out[i] = html.EscapeString(l)
+		}
+		return langName, out
+	}
+
+	iter, err := lexer.Tokenise(nil, content)
+	if err != nil {
+		rawLines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+		out := make([]string, len(rawLines))
+		for i, l := range rawLines {
+			out[i] = html.EscapeString(l)
+		}
+		return langName, out
+	}
+
+	tokens := iter.Tokens()
+	lineTokens := splitTokensByLine(tokens)
+	formatter := chromahtml.New(
+		chromahtml.WithClasses(true),
+		chromahtml.PreventSurroundingPre(true),
+	)
+
+	out := make([]string, len(lineTokens))
+	var buf bytes.Buffer
+	for i, lt := range lineTokens {
+		if len(lt) == 0 {
+			out[i] = ""
+			continue
+		}
+		buf.Reset()
+		if err := formatter.Format(&buf, styles.Fallback, chroma.Literator(lt...)); err != nil {
+			var plain strings.Builder
+			for _, t := range lt {
+				plain.WriteString(t.Value)
+			}
+			out[i] = html.EscapeString(plain.String())
+			continue
+		}
+		out[i] = buf.String()
+	}
+	return langName, out
+}
+
+func splitTokensByLine(tokens []chroma.Token) [][]chroma.Token {
+	var lines [][]chroma.Token
+	var current []chroma.Token
+	for _, tok := range tokens {
+		val := strings.ReplaceAll(tok.Value, "\r\n", "\n")
+		if !strings.Contains(val, "\n") {
+			if val != "" {
+				current = append(current, chroma.Token{Type: tok.Type, Value: val})
+			}
+			continue
+		}
+		parts := strings.Split(val, "\n")
+		for i, part := range parts {
+			if part != "" {
+				current = append(current, chroma.Token{Type: tok.Type, Value: part})
+			}
+			if i < len(parts)-1 {
+				lines = append(lines, current)
+				current = nil
+			}
+		}
+	}
+	if len(current) > 0 || len(lines) == 0 {
+		lines = append(lines, current)
+	}
+	return lines
+}
+
+// fencedCodeRenderer renders mermaid blocks as interactive SVG diagram containers
+// and all other fenced code blocks with Chroma syntax highlighting.
+type fencedCodeRenderer struct {
+	diagramCount int
+}
+
+func (r *fencedCodeRenderer) RegisterFuncs(reg renderer.NodeRendererFuncRegisterer) {
+	reg.Register(ast.KindFencedCodeBlock, r.renderFencedCodeBlock)
+}
+
+func (r *fencedCodeRenderer) renderFencedCodeBlock(w util.BufWriter, source []byte, node ast.Node, entering bool) (ast.WalkStatus, error) {
+	if !entering {
+		return ast.WalkContinue, nil
+	}
+	n := node.(*ast.FencedCodeBlock)
+	lang := strings.TrimSpace(string(n.Language(source)))
+
+	var codeBuf bytes.Buffer
+	for i := 0; i < n.Lines().Len(); i++ {
+		seg := n.Lines().At(i)
+		codeBuf.Write(seg.Value(source))
+	}
+	code := codeBuf.String()
+
+	if strings.EqualFold(lang, "mermaid") {
+		r.diagramCount++
+		safeSrc := escapeScriptContent(strings.TrimSpace(code))
+		fmt.Fprintf(w, `<div class="dw-diagram" data-diagram-id="diagram-%d">`+
+			`<div class="dw-diagram-toolbar">`+
+			`<span class="dw-diagram-label">Diagram</span>`+
+			`<div class="dw-diagram-controls">`+
+			`<button type="button" class="dw-diagram-btn" data-action="zoom-in" title="Zoom in" aria-label="Zoom in">+</button>`+
+			`<button type="button" class="dw-diagram-btn" data-action="zoom-out" title="Zoom out" aria-label="Zoom out">&minus;</button>`+
+			`<button type="button" class="dw-diagram-btn" data-action="reset" title="Reset view" aria-label="Reset view">Reset</button>`+
+			`</div>`+
+			`</div>`+
+			`<div class="dw-diagram-viewport"><div class="dw-diagram-canvas"></div></div>`+
+			`<script type="text/plain" class="dw-mermaid-src">%s</script>`+
+			`</div>`+"\n",
+			r.diagramCount, safeSrc)
+		return ast.WalkSkipChildren, nil
+	}
+
+	highlighted, langName := highlightCodeBlock(code, lang)
+	label := lang
+	if label == "" && langName != "" && langName != "fallback" {
+		label = langName
+	}
+	_, _ = w.WriteString(`<div class="dw-codeblock">`)
+	if label != "" {
+		fmt.Fprintf(w, `<div class="dw-codeblock-header"><span class="dw-codeblock-lang">%s</span><button type="button" class="dw-copy-btn" data-copy-code>Copy</button></div>`, html.EscapeString(label))
+	} else {
+		_, _ = w.WriteString(`<div class="dw-codeblock-header"><span class="dw-codeblock-lang">code</span><button type="button" class="dw-copy-btn" data-copy-code>Copy</button></div>`)
+	}
+	_, _ = w.WriteString(highlighted)
+	_, _ = w.WriteString("</div>\n")
+	return ast.WalkSkipChildren, nil
+}
+
+func escapeScriptContent(s string) string {
+	// Prevent accidental closing of the <script> tag.
+	var out strings.Builder
+	out.Grow(len(s))
+	lower := strings.ToLower(s)
+	i := 0
+	for i < len(s) {
+		idx := strings.Index(lower[i:], "</script")
+		if idx == -1 {
+			out.WriteString(s[i:])
+			break
+		}
+		out.WriteString(s[i : i+idx])
+		out.WriteString("<\\/" + s[i+idx+2:i+idx+8])
+		i += idx + 8
+	}
+	return out.String()
+}

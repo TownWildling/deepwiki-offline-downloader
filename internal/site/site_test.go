@@ -1,0 +1,426 @@
+package site
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+
+	"deepwiki-site/internal/codecache"
+	"deepwiki-site/internal/schema"
+)
+
+func makeTestArchive() *schema.Archive {
+	return &schema.Archive{
+		Manifest: schema.Manifest{
+			SchemaVersion: 1,
+			Owner:         "sindresorhus",
+			Repo:          "awesome",
+			Title:         "sindresorhus/awesome",
+			DeepWikiURL:   "https://deepwiki.com/sindresorhus/awesome",
+			GitHubURL:     "https://github.com/sindresorhus/awesome",
+			CommitHash:    "c4919d35a1b2c3d4e5f60718293a4b5c6d7e8f90",
+			TOC: []schema.TocNode{
+				{
+					ID:    "1",
+					Title: "Overview",
+					Slug:  "1-overview",
+					File:  "articles/1-overview.md",
+					Children: []schema.TocNode{
+						{
+							ID:    "1.1",
+							Title: "Getting Started",
+							Slug:  "1.1-getting-started",
+							File:  "articles/1.1-getting-started.md",
+						},
+					},
+				},
+			},
+		},
+		Articles: map[string]string{
+			"1-overview": strings.Join([]string{
+				"# Overview",
+				"",
+				"See [Getting Started](#1.1) and [lib/main.go:2-4]() for details.",
+				"",
+				"## Architecture",
+				"",
+				"[../assets/arch.png]",
+				"",
+				"### Data Flow",
+				"",
+				"```mermaid",
+				"flowchart TD",
+				"  A[Start] --> B[End]",
+				"```",
+				"",
+				"```go",
+				"package main",
+				"func main() {}",
+				"```",
+				"",
+				"<details><summary>Relevant source files</summary>",
+				"",
+				"- [lib/main.go](lib/main.go)",
+				"",
+				"</details>",
+			}, "\n"),
+			"1.1-getting-started": strings.Join([]string{
+				"# Getting Started",
+				"",
+				"## Installation",
+				"",
+				"Run the build command. Check [README.md:1]().",
+			}, "\n"),
+		},
+		Assets: map[string][]byte{
+			"assets/arch.png": []byte("fake-png-bytes"),
+		},
+	}
+}
+
+func makeTestCache(t *testing.T) *codecache.Result {
+	t.Helper()
+	cacheDir := t.TempDir()
+
+	files := map[string]string{
+		"lib/main.go": "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tfmt.Println(\"hello\")\n}\n",
+		"README.md":   "# Awesome\n\nAwesome lists about all kinds of interesting topics.\n",
+		"extra.txt":   "uncited helper file\n",
+	}
+	for rel, body := range files {
+		full := filepath.Join(cacheDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	return &codecache.Result{
+		Mode:       codecache.ModeFull,
+		CommitHash: "c4919d35a1b2c3d4e5f60718293a4b5c6d7e8f90",
+		CacheDir:   cacheDir,
+		CitedFiles: map[string]bool{
+			"lib/main.go": true,
+			"README.md":   true,
+		},
+		AllFiles: []string{"README.md", "extra.txt", "lib/main.go"},
+	}
+}
+
+func readFileString(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return string(b)
+}
+
+func assertNoExternalAssets(t *testing.T, htmlContent, cssContent string) {
+	t.Helper()
+	// Check that <script src=...>, <link href=...>, <img src=...>, and CSS url(...) never point to http:// or https://
+	extAttrRe := regexp.MustCompile(`(?i)<(?:script|link|img)\b[^>]*\b(?:src|href)=["'](?:https?:)?//`)
+	if match := extAttrRe.FindString(htmlContent); match != "" {
+		t.Errorf("found external asset/script/stylesheet load in HTML: %s", match)
+	}
+	extCSSRe := regexp.MustCompile(`(?i)url\(\s*["']?(?:https?:)?//`)
+	if match := extCSSRe.FindString(cssContent); match != "" {
+		t.Errorf("found external font/asset URL in CSS: %s", match)
+	}
+}
+
+func TestBuildWithCachedCode(t *testing.T) {
+	outDir := t.TempDir()
+	archive := makeTestArchive()
+	cache := makeTestCache(t)
+
+	if err := Build(Options{
+		Archive: archive,
+		Cache:   cache,
+		OutDir:  outDir,
+	}); err != nil {
+		t.Fatalf("Build failed: %v", err)
+	}
+
+	// 1. Directory URLs and root redirect
+	rootHTML := readFileString(t, filepath.Join(outDir, "index.html"))
+	if !strings.Contains(rootHTML, `<meta http-equiv="refresh" content="0; url=/wiki/1-overview/">`) {
+		t.Errorf("root index.html missing meta refresh to /wiki/1-overview/:\n%s", rootHTML)
+	}
+	if !strings.Contains(rootHTML, `href="/wiki/1-overview/"`) {
+		t.Errorf("root index.html missing clickable link to /wiki/1-overview/")
+	}
+
+	overviewHTML := readFileString(t, filepath.Join(outDir, "wiki", "1-overview", "index.html"))
+	gettingStartedHTML := readFileString(t, filepath.Join(outDir, "wiki", "1.1-getting-started", "index.html"))
+	codeHTML := readFileString(t, filepath.Join(outDir, "code", "index.html"))
+	css := readFileString(t, filepath.Join(outDir, "assets", "style.css"))
+
+	// 2. Dark mode default + light mode CSS + bundled Geist fonts
+	if !strings.Contains(overviewHTML, `<html lang="en" class="dark">`) {
+		t.Errorf("article HTML must default to dark mode (<html lang=\"en\" class=\"dark\">)")
+	}
+	for _, wantCSS := range []string{
+		"font-family: 'Geist'",
+		"font-family: 'Geist Mono'",
+		"Geist-Variable.woff2",
+		"Geist-Italic-Variable.woff2",
+		"GeistMono-Variable.woff2",
+		"GeistMono-Italic-Variable.woff2",
+		"#101010",
+		"#cbcbcb",
+		".light {",
+		"#f8f7f6",
+		"#333333",
+		".dark .chroma",
+		".light .chroma",
+		"max-width: 100%",
+		"max-height: 70vh",
+	} {
+		if !strings.Contains(css, wantCSS) {
+			t.Errorf("style.css missing expected rule/token %q", wantCSS)
+		}
+	}
+
+	// 3. Zero external asset/script/font/stylesheet loads
+	assertNoExternalAssets(t, overviewHTML, css)
+	assertNoExternalAssets(t, codeHTML, css)
+
+	// Verify embedded assets and archive assets exist on disk
+	for _, rel := range []string{
+		"assets/style.css",
+		"assets/app.js",
+		"assets/mermaid.min.js",
+		"assets/fonts/Geist-Variable.woff2",
+		"assets/fonts/Geist-Italic-Variable.woff2",
+		"assets/fonts/GeistMono-Variable.woff2",
+		"assets/fonts/GeistMono-Italic-Variable.woff2",
+		"assets/licenses/geist-LICENSE.txt",
+		"assets/licenses/mermaid-LICENSE.txt",
+		"assets/arch.png",
+	} {
+		if _, err := os.Stat(filepath.Join(outDir, filepath.FromSlash(rel))); err != nil {
+			t.Errorf("expected emitted asset %s: %v", rel, err)
+		}
+	}
+
+	// 4. Title is owner/repo and Code button says "Code cached"
+	if !strings.Contains(overviewHTML, `<a class="dw-brand" href="/wiki/1-overview/">sindresorhus/awesome</a>`) {
+		t.Errorf("header missing owner/repo brand title")
+	}
+	if !strings.Contains(overviewHTML, `>Code cached</a>`) {
+		t.Errorf("cached build must label code button 'Code cached'")
+	}
+	if !strings.Contains(overviewHTML, `href="https://github.com/sindresorhus/awesome"`) {
+		t.Errorf("header missing GitHub repo link")
+	}
+	if !strings.Contains(overviewHTML, `href="https://deepwiki.com/sindresorhus/awesome"`) {
+		t.Errorf("header missing DeepWiki link")
+	}
+
+	// 5. Internal #section-id link resolved, image rewritten, headings extracted
+	if !strings.Contains(overviewHTML, `href="/wiki/1.1-getting-started/"`) {
+		t.Errorf("internal #1.1 link was not resolved to /wiki/1.1-getting-started/")
+	}
+	if !strings.Contains(overviewHTML, `src="/assets/arch.png"`) {
+		t.Errorf("relative ../assets/arch.png image was not rewritten to /assets/arch.png")
+	}
+	if !strings.Contains(overviewHTML, `href="#architecture"`) || !strings.Contains(overviewHTML, `href="#data-flow"`) {
+		t.Errorf("On this page TOC missing h2/h3 headings")
+	}
+
+	// 6. Mermaid SVG container with no raw diagram <pre><code>
+	if !strings.Contains(overviewHTML, `<div class="dw-diagram"`) {
+		t.Errorf("missing interactive Mermaid .dw-diagram container")
+	}
+	if !strings.Contains(overviewHTML, `<script type="text/plain" class="dw-mermaid-src">flowchart TD`) {
+		t.Errorf("missing hidden Mermaid script source")
+	}
+	if strings.Contains(overviewHTML, `language-mermaid`) || strings.Contains(overviewHTML, `<pre><code>flowchart TD`) {
+		t.Errorf("raw mermaid code block must not appear in human site HTML")
+	}
+	// Non-mermaid fenced code block should be Chroma highlighted
+	if !strings.Contains(overviewHTML, `class="chroma"`) {
+		t.Errorf("expected Chroma syntax-highlighted code block")
+	}
+
+	// 7. Cached code citations point to local /code/ and NOT GitHub
+	citationRe := regexp.MustCompile(`<a class="dw-cite"[^>]*href="([^"]+)"[^>]*>`)
+	matches := citationRe.FindAllStringSubmatch(overviewHTML, -1)
+	if len(matches) < 2 {
+		t.Fatalf("expected at least 2 code citations in overview HTML, got %d", len(matches))
+	}
+	for _, m := range matches {
+		href := m[1]
+		if strings.Contains(href, "github.com") {
+			t.Errorf("cached code citation must not link to GitHub: %s", href)
+		}
+		if !strings.HasPrefix(href, "/code/?file=") {
+			t.Errorf("cached code citation must point to /code/?file=..., got %s", href)
+		}
+	}
+	if !strings.Contains(overviewHTML, `/code/?file=lib%2Fmain.go#L2-L4`) {
+		t.Errorf("expected line-range citation link /code/?file=lib%%2Fmain.go#L2-L4")
+	}
+	if !strings.Contains(gettingStartedHTML, `/code/?file=README.md#L1-L1`) {
+		t.Errorf("expected single-line citation link /code/?file=README.md#L1-L1")
+	}
+
+	// 8. Code data JSON files and /code/index.html
+	var codeIdx codeIndexJSON
+	if err := json.Unmarshal([]byte(readFileString(t, filepath.Join(outDir, "code-data", "index.json"))), &codeIdx); err != nil {
+		t.Fatalf("unmarshal code-data/index.json: %v", err)
+	}
+	if !codeIdx.Cached || len(codeIdx.Files) != 3 {
+		t.Fatalf("unexpected code-data index: cached=%v files=%d", codeIdx.Cached, len(codeIdx.Files))
+	}
+	var mainSummary *codeFileSummary
+	for i := range codeIdx.Files {
+		if codeIdx.Files[i].Path == "lib/main.go" {
+			mainSummary = &codeIdx.Files[i]
+			break
+		}
+	}
+	if mainSummary == nil || !mainSummary.Cited {
+		t.Fatalf("expected lib/main.go to be present and marked cited in code-data/index.json")
+	}
+	var mainFile codeFileJSON
+	if err := json.Unmarshal([]byte(readFileString(t, filepath.Join(outDir, "code-data", filepath.FromSlash(mainSummary.DataFile)))), &mainFile); err != nil {
+		t.Fatalf("unmarshal code file json: %v", err)
+	}
+	if mainFile.Language != "Go" || len(mainFile.Lines) < 5 {
+		t.Errorf("unexpected highlighted file payload: lang=%q lines=%d", mainFile.Language, len(mainFile.Lines))
+	}
+	if !strings.Contains(codeHTML, `Cached files (3)`) || !strings.Contains(codeHTML, `dw-cited-badge`) {
+		t.Errorf("cached /code/index.html missing file list or cited badge")
+	}
+
+	// 9. search-index.json
+	var searchItems []searchEntry
+	if err := json.Unmarshal([]byte(readFileString(t, filepath.Join(outDir, "search-index.json"))), &searchItems); err != nil {
+		t.Fatalf("unmarshal search-index.json: %v", err)
+	}
+	if len(searchItems) != 2 {
+		t.Fatalf("expected 2 search index entries, got %d", len(searchItems))
+	}
+	if searchItems[0].Slug != "1-overview" || searchItems[0].Title != "Overview" || !strings.Contains(searchItems[0].Text, "Architecture") {
+		t.Errorf("unexpected first search entry: %+v", searchItems[0])
+	}
+	if strings.Contains(searchItems[0].Text, "flowchart TD") {
+		t.Errorf("mermaid diagram syntax should be excluded from search plain text")
+	}
+}
+
+func TestBuildWithoutCodeCache(t *testing.T) {
+	outDir := t.TempDir()
+	archive := makeTestArchive()
+
+	if err := Build(Options{
+		Archive: archive,
+		Cache:   nil,
+		OutDir:  outDir,
+	}); err != nil {
+		t.Fatalf("Build without cache failed: %v", err)
+	}
+
+	overviewHTML := readFileString(t, filepath.Join(outDir, "wiki", "1-overview", "index.html"))
+	codeHTML := readFileString(t, filepath.Join(outDir, "code", "index.html"))
+
+	if strings.Contains(overviewHTML, "Code cached") {
+		t.Errorf("uncached build must NOT display 'Code cached' button label")
+	}
+	if !strings.Contains(overviewHTML, `>Code</a>`) {
+		t.Errorf("uncached build must label code button 'Code'")
+	}
+	if !strings.Contains(overviewHTML, `data-has-code-cache="false"`) {
+		t.Errorf("uncached article HTML must mark data-has-code-cache=false")
+	}
+
+	// Uncached /code/index.html states files are not on disk, lists cited files, and names gh CLI
+	for _, want := range []string{
+		"not on disk",
+		"GitHub CLI",
+		"gh repo clone sindresorhus/awesome",
+		"gh api repos/sindresorhus/awesome/contents/lib/main.go",
+		"lib/main.go",
+		"README.md",
+	} {
+		if !strings.Contains(codeHTML, want) {
+			t.Errorf("uncached /code/index.html missing %q", want)
+		}
+	}
+}
+
+func TestBuildWithBasePath(t *testing.T) {
+	outDir := t.TempDir()
+	archive := makeTestArchive()
+	cache := makeTestCache(t)
+
+	if err := Build(Options{
+		Archive:  archive,
+		Cache:    cache,
+		OutDir:   outDir,
+		BasePath: "/docs/wiki-site/",
+	}); err != nil {
+		t.Fatalf("Build with BasePath failed: %v", err)
+	}
+
+	rootHTML := readFileString(t, filepath.Join(outDir, "index.html"))
+	if !strings.Contains(rootHTML, `content="0; url=/docs/wiki-site/wiki/1-overview/"`) {
+		t.Errorf("root redirect missing normalized base path: %s", rootHTML)
+	}
+
+	overviewHTML := readFileString(t, filepath.Join(outDir, "wiki", "1-overview", "index.html"))
+	for _, want := range []string{
+		`href="/docs/wiki-site/assets/style.css"`,
+		`src="/docs/wiki-site/assets/mermaid.min.js"`,
+		`src="/docs/wiki-site/assets/app.js"`,
+		`data-base-path="/docs/wiki-site"`,
+		`href="/docs/wiki-site/wiki/1.1-getting-started/"`,
+		`href="/docs/wiki-site/code/"`,
+		`href="/docs/wiki-site/code/?file=lib%2Fmain.go#L2-L4"`,
+		`src="/docs/wiki-site/assets/arch.png"`,
+	} {
+		if !strings.Contains(overviewHTML, want) {
+			t.Errorf("article HTML with BasePath missing %q", want)
+		}
+	}
+
+	var searchItems []searchEntry
+	if err := json.Unmarshal([]byte(readFileString(t, filepath.Join(outDir, "search-index.json"))), &searchItems); err != nil {
+		t.Fatalf("unmarshal search-index.json: %v", err)
+	}
+	if len(searchItems) == 0 || searchItems[0].URL != "/docs/wiki-site/wiki/1-overview/" {
+		t.Errorf("search-index.json URL did not include BasePath: %+v", searchItems)
+	}
+}
+
+func TestNormalizeBasePath(t *testing.T) {
+	cases := map[string]string{
+		"":           "",
+		"/":          "",
+		"docs":       "/docs",
+		"/docs/":     "/docs",
+		"/a/b/c/":    "/a/b/c",
+		"  /sub/  ":  "/sub",
+	}
+	for in, want := range cases {
+		if got := normalizeBasePath(in); got != want {
+			t.Errorf("normalizeBasePath(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestBuildValidationErrors(t *testing.T) {
+	if err := Build(Options{OutDir: t.TempDir()}); err == nil {
+		t.Errorf("expected error for nil Archive")
+	}
+	if err := Build(Options{Archive: makeTestArchive(), OutDir: ""}); err == nil {
+		t.Errorf("expected error for empty OutDir")
+	}
+}
