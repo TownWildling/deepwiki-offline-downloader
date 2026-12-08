@@ -351,6 +351,7 @@ with zipfile.ZipFile(sys.argv[1], 'r') as zf:
     assert.equal(inspected.manifest.toc[0].children.length, 1);
     assert.equal(inspected.manifest.assets.length, 1);
     assert.equal(inspected.manifest.assets[0].path, 'assets/arch.png');
+    assert.equal(inspected.manifest.assets[0].mime_type, 'image/png');
     assert.equal(inspected.manifest.diagrams.length, 1);
     assert.equal(inspected.manifest.diagrams[0].file, 'diagrams/1-overview-1.mmd');
 
@@ -366,4 +367,32 @@ with zipfile.ZipFile(sys.argv[1], 'r') as zf:
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('extractArchive parses host-prefixed repo_full_name (github.com/owner/repo)', async () => {
+  const wikiRow = `14:${JSON.stringify({
+    wiki: {
+      metadata: {
+        repo_name: 'sindresorhus/awesome',
+        repo_full_name: 'github.com/sindresorhus/awesome',
+        commit_hash: 'c4919d35',
+        full_commit_sha: 'c4919d35a1b2c3d4e5f60718293a4b5c6d7e8f90',
+      },
+      pages: [{ page_plan: { id: '1', title: 'Overview' }, content: '$17' }],
+    },
+  })}\n`;
+  const html = wrapNextFHtml([makeTChunk('17', '# Overview\n') + '\n' + wikiRow]);
+
+  const result = await extractor.extractArchive({
+    html,
+    repoUrl: 'https://deepwiki.com/sindresorhus/awesome',
+    delaySeconds: 0,
+  });
+
+  assert.equal(result.zipFilename, 'sindresorhus-awesome-deepwiki.zip');
+  assert.equal(result.manifest.owner, 'sindresorhus');
+  assert.equal(result.manifest.repo, 'awesome');
+  assert.equal(result.manifest.title, 'sindresorhus/awesome');
+  assert.equal(result.manifest.deepwiki_url, 'https://deepwiki.com/sindresorhus/awesome');
+  assert.equal(result.manifest.github_url, 'https://github.com/sindresorhus/awesome');
 });

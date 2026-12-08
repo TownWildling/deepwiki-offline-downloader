@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DeepWiki Archive Extractor
 // @namespace    https://deepwiki.com/
-// @version      0.1.0
+// @version      0.1.1
 // @description  Export complete DeepWiki repositories (TOC, Markdown, images, diagrams) as a portable schema v1 ZIP archive.
 // @match        https://deepwiki.com/*/*
 // @grant        GM_getValue
@@ -680,6 +680,27 @@
   }
 
   /**
+   * Parse owner and repo from "owner/repo", "host/owner/repo", or a full URL.
+   * @param {string|null|undefined} raw
+   * @returns {{ owner: string, repo: string } | null}
+   */
+  function parseOwnerRepo(raw) {
+    if (!raw || typeof raw !== 'string') return null;
+    const cleaned = raw.trim().replace(/^https?:\/\//i, '').replace(/\.git$/i, '');
+    const parts = cleaned
+      .split('/')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length >= 3 && (parts[0].includes('.') || parts[0].includes(':'))) {
+      return { owner: parts[1], repo: parts[2] };
+    }
+    if (parts.length === 2) {
+      return { owner: parts[0], repo: parts[1] };
+    }
+    return null;
+  }
+
+  /**
    * Extract a full DeepWiki repository archive atomically into an in-memory ZIP.
    * Aborts cleanly without returning a partial archive if any request fails.
    * @param {object} opts
@@ -703,18 +724,12 @@
     const meta = parsed.metadata || {};
     const cleanRepoUrl = String(repoUrl || '').replace(/\/+$/, '');
 
-    let owner = '';
-    let repo = '';
-    if (meta.repo_full_name && meta.repo_full_name.includes('/')) {
-      const parts = meta.repo_full_name.split('/');
-      owner = parts[0].trim();
-      repo = parts[1].trim();
-    } else if (cleanRepoUrl) {
-      const u = new URL(cleanRepoUrl);
-      const segs = u.pathname.split('/').filter(Boolean);
-      owner = segs[0] || '';
-      repo = segs[1] || '';
-    }
+    const parsedRepo =
+      parseOwnerRepo(meta.repo_full_name) ||
+      parseOwnerRepo(meta.repo_name) ||
+      parseOwnerRepo(cleanRepoUrl);
+    const owner = parsedRepo ? parsedRepo.owner : '';
+    const repo = parsedRepo ? parsedRepo.repo : '';
     if (!owner || !repo) {
       throw new Error('Could not determine repository owner/name');
     }
@@ -791,7 +806,7 @@
       assetsManifest.push({
         path: assetPath,
         original_url: imgUrl,
-        content_type: contentType || 'application/octet-stream',
+        mime_type: contentType || 'application/octet-stream',
       });
       zipEntries.push({ path: assetPath, content: buf });
     }
@@ -1049,6 +1064,7 @@
       rewriteImageUrls,
       parseRetryAfter,
       fetchWithRetry,
+      parseOwnerRepo,
       buildZip,
       extractArchive,
     };
