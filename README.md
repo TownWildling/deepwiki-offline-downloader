@@ -19,6 +19,7 @@ Generated sites embed all fonts, scripts, styles, and images locally, making zer
 3. **Download and extract `deepwiki-site`.** Get the `.zip` package for your OS and CPU architecture from [GitHub Releases](https://github.com/TownWildling/deepwiki-offline-downloader/releases/latest) and extract it.
 
    Each release package contains:
+
    ```text
    deepwiki-site/
    ├── deepwiki-site        # or deepwiki-site.exe on Windows
