@@ -203,6 +203,7 @@ func rewriteArticle(
 	rootPrefix string,
 	articlePrefix string,
 ) string {
+	md, _ = citation.ExtractRelevantSourceFiles(md)
 	rewritten := citation.RewriteMarkdown(md, func(c citation.Citation) string {
 		switch c.Kind {
 		case citation.KindRange:

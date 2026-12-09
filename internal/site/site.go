@@ -131,9 +131,17 @@ func Build(opts Options) error {
 	searchEntries := make([]searchEntry, 0, len(flatTOC))
 	for idx, node := range flatTOC {
 		rawMD := opts.Archive.Articles[node.Slug]
-		renderedHTML, headings, plainText, err := renderArticleMarkdown(rawMD, basePath, idToSlug, slugSet)
+		bodyMD, sourcesMD := citation.ExtractRelevantSourceFiles(rawMD)
+		renderedHTML, headings, plainText, err := renderArticleMarkdown(bodyMD, basePath, idToSlug, slugSet)
 		if err != nil {
 			return fmt.Errorf("site: render article %s: %w", node.Slug, err)
+		}
+		var sourcesHTML string
+		if sourcesMD != "" {
+			sourcesHTML, _, _, err = renderArticleMarkdown(sourcesMD, basePath, idToSlug, slugSet)
+			if err != nil {
+				return fmt.Errorf("site: render article sources %s: %w", node.Slug, err)
+			}
 		}
 
 		data := articlePageData{
@@ -157,6 +165,7 @@ func Build(opts Options) error {
 			ArticleTitle: node.Title,
 			ArticleSlug:  node.Slug,
 			ContentHTML:  template.HTML(renderedHTML),
+			SourcesHTML:  template.HTML(sourcesHTML),
 			Headings:     headings,
 		}
 		if idx > 0 {

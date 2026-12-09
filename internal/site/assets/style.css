@@ -540,6 +540,22 @@ pre,
   color: var(--fg-strong);
 }
 
+.dw-article-sources {
+  margin-top: 32px;
+}
+
+.dw-article-sources details {
+  background-color: transparent;
+  border-color: var(--border);
+  color: var(--fg-muted);
+  font-size: 13px;
+}
+
+.dw-article-sources summary {
+  color: var(--fg-muted);
+  font-size: 13px;
+}
+
 /* Pager */
 .dw-pager {
   max-width: 672px;

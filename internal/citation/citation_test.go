@@ -3,6 +3,7 @@ package citation
 import (
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -201,5 +202,23 @@ func TestBareLineCitationsWithSourcesContext(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("ParseMarkdown bare line context mismatch:\ngot:  %+v\nwant: %+v", got, want)
+	}
+}
+
+func TestExtractRelevantSourceFiles(t *testing.T) {
+	md := "# Overview\n\n" +
+		"<details>\n<summary>Relevant source files</summary>\n\n" +
+		"- [a.go](a.go)\n\n</details>\n\n" +
+		"## Intro\n\nBody text.\n"
+
+	body, sources := ExtractRelevantSourceFiles(md)
+	if strings.Contains(body, "Relevant source files") {
+		t.Fatalf("expected Relevant source files removed from body, got:\n%s", body)
+	}
+	if !strings.Contains(body, "# Overview") || !strings.Contains(body, "Body text.") {
+		t.Fatalf("body lost article content:\n%s", body)
+	}
+	if !strings.Contains(sources, "Relevant source files") || !strings.Contains(sources, "[a.go](a.go)") {
+		t.Fatalf("unexpected extracted sources block:\n%s", sources)
 	}
 }

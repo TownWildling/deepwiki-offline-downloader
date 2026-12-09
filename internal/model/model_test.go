@@ -391,3 +391,38 @@ func TestBuildSafeFenceAndValidation(t *testing.T) {
 		t.Errorf("expected error for empty OutDir")
 	}
 }
+
+func TestBuildStripsRelevantSourceFilesFromLLMOutput(t *testing.T) {
+	outDir := t.TempDir()
+	archive := &schema.Archive{
+		Manifest: schema.Manifest{
+			SchemaVersion: 1,
+			Owner:         "o",
+			Repo:          "r",
+			Title:         "o/r",
+			DeepWikiURL:   "https://deepwiki.com/o/r",
+			GitHubURL:     "https://github.com/o/r",
+			CommitHash:    "abcdef1",
+			TOC: []schema.TocNode{
+				{ID: "1", Title: "Intro", Slug: "1-intro", File: "articles/1-intro.md"},
+			},
+		},
+		Articles: map[string]string{
+			"1-intro": "# Intro\n\n<details>\n<summary>Relevant source files</summary>\n\n- [a.go](a.go)\n\n</details>\n\nBody text [a.go:1-2]().\n",
+		},
+	}
+	if _, err := Build(Options{Archive: archive, OutDir: outDir}); err != nil {
+		t.Fatalf("Build failed: %v", err)
+	}
+	md := mustRead(t, filepath.Join(outDir, "md", "1-intro.md"))
+	if strings.Contains(md, "Relevant source files") {
+		t.Errorf("md/1-intro.md should strip Relevant source files block:\n%s", md)
+	}
+	if !strings.Contains(md, "Body text") {
+		t.Errorf("md/1-intro.md missing article body:\n%s", md)
+	}
+	full := mustRead(t, filepath.Join(outDir, "llms-full.txt"))
+	if strings.Contains(full, "Relevant source files") {
+		t.Errorf("llms-full.txt should strip Relevant source files block:\n%s", full)
+	}
+}

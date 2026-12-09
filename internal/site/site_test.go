@@ -424,3 +424,21 @@ func TestBuildValidationErrors(t *testing.T) {
 		t.Errorf("expected error for empty OutDir")
 	}
 }
+
+func TestRelevantSourceFilesMovedToFooter(t *testing.T) {
+	outDir := t.TempDir()
+	archive := makeTestArchive()
+	if err := Build(Options{Archive: archive, OutDir: outDir}); err != nil {
+		t.Fatalf("Build failed: %v", err)
+	}
+	overviewHTML := readFileString(t, filepath.Join(outDir, "wiki", "1-overview", "index.html"))
+	articleEnd := strings.Index(overviewHTML, "</article>")
+	footerStart := strings.Index(overviewHTML, `<footer class="dw-article-sources`)
+	sourcesIdx := strings.Index(overviewHTML, "Relevant source files")
+	if articleEnd == -1 || footerStart == -1 || sourcesIdx == -1 {
+		t.Fatalf("missing expected article/footer/sources markers (articleEnd=%d, footerStart=%d, sourcesIdx=%d)", articleEnd, footerStart, sourcesIdx)
+	}
+	if !(articleEnd < footerStart && footerStart < sourcesIdx) {
+		t.Errorf("expected Relevant source files inside footer after </article>, got articleEnd=%d footerStart=%d sourcesIdx=%d", articleEnd, footerStart, sourcesIdx)
+	}
+}

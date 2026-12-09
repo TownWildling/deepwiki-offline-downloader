@@ -44,6 +44,7 @@ type articlePageData struct {
 	ArticleTitle string
 	ArticleSlug  string
 	ContentHTML  template.HTML
+	SourcesHTML  template.HTML
 	Headings     []headingItem
 	PrevTitle    string
 	PrevURL      string
@@ -202,6 +203,11 @@ const articleHTMLTemplate = `<!DOCTYPE html>
       <article class="dw-content">
         {{.ContentHTML}}
       </article>
+      {{- if .SourcesHTML}}
+      <footer class="dw-article-sources dw-content" aria-label="Relevant source files">
+        {{.SourcesHTML}}
+      </footer>
+      {{- end}}
       {{- if or .PrevURL .NextURL}}
       <nav class="dw-pager" aria-label="Article pagination">
         <div>

@@ -3,6 +3,7 @@ package citation
 import (
 	"fmt"
 	"path"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -31,6 +32,26 @@ type SnippetKey struct {
 	Path      string
 	StartLine int
 	EndLine   int
+}
+
+var relevantSourcesRe = regexp.MustCompile(`(?is)\n?<details>\s*<summary>\s*Relevant source files\s*</summary>.*?</details>\s*`)
+
+// ExtractRelevantSourceFiles removes any DeepWiki "Relevant source files" <details>
+// block from md and returns the cleaned markdown body alongside the extracted block(s).
+func ExtractRelevantSourceFiles(md string) (body string, sourcesBlock string) {
+	matches := relevantSourcesRe.FindAllString(md, -1)
+	if len(matches) == 0 {
+		return md, ""
+	}
+	var extracted []string
+	for _, m := range matches {
+		extracted = append(extracted, strings.TrimSpace(m))
+	}
+	cleaned := relevantSourcesRe.ReplaceAllString(md, "\n\n")
+	for strings.Contains(cleaned, "\n\n\n") {
+		cleaned = strings.ReplaceAll(cleaned, "\n\n\n", "\n\n")
+	}
+	return strings.TrimLeft(cleaned, "\n"), strings.Join(extracted, "\n\n")
 }
 
 // ParseMarkdown extracts all code citations outside fenced code blocks and inline code spans.
