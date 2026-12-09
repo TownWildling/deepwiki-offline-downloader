@@ -286,7 +286,10 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 		loadDur := time.Since(t0)
 
 		tCache := time.Now()
-		citedFiles := citation.CollectCitedFiles(archive.Articles)
+		var citedFiles []string
+		if cacheMode != codecache.ModeNone {
+			citedFiles = citation.CollectCitedFiles(archive.Articles)
+		}
 		cacheRes, err := codecache.Ensure(ctx, codecache.Options{
 			GitHubURL:  archive.Manifest.GitHubURL,
 			CommitHash: archive.Manifest.CommitHash,

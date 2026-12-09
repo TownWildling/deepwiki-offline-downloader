@@ -1,7 +1,10 @@
 package site
 
 import (
+	"html"
 	"html/template"
+	"net/url"
+	"strings"
 
 	"deepwiki-site/internal/schema"
 )
@@ -9,8 +12,10 @@ import (
 type tocItem struct {
 	ID       string
 	Title    string
+	EscTitle string
 	Slug     string
 	URL      string
+	EscURL   string
 	Active   bool
 	Children []tocItem
 }
@@ -36,7 +41,7 @@ type pageBaseData struct {
 	CodeURL        string
 	HasCodeCache   bool
 	CodeButtonText string
-	TOC            []tocItem
+	TOCHTML        template.HTML
 }
 
 type articlePageData struct {
@@ -63,10 +68,12 @@ type codeFileSummary struct {
 
 type codePageData struct {
 	pageBaseData
-	CacheMode    string
-	Files        []codeFileSummary
-	CitedFiles   []string
-	MissingCited []string
+	CacheMode        string
+	FilesCount       int
+	CitedFilesCount  int
+	SidebarListHTML  template.HTML
+	UncachedListHTML template.HTML
+	MissingCited     []string
 }
 
 type redirectPageData struct {
@@ -74,19 +81,117 @@ type redirectPageData struct {
 	TargetURL string
 }
 
-func buildTOCTree(nodes []schema.TocNode, basePath, activeSlug string) []tocItem {
+func buildTOCTree(nodes []schema.TocNode, basePath string) []tocItem {
 	out := make([]tocItem, 0, len(nodes))
 	for _, n := range nodes {
+		u := basePath + "/wiki/" + n.Slug + "/"
 		out = append(out, tocItem{
 			ID:       n.ID,
 			Title:    n.Title,
+			EscTitle: html.EscapeString(n.Title),
 			Slug:     n.Slug,
-			URL:      basePath + "/wiki/" + n.Slug + "/",
-			Active:   n.Slug == activeSlug,
-			Children: buildTOCTree(n.Children, basePath, activeSlug),
+			URL:      u,
+			EscURL:   html.EscapeString(u),
+			Children: buildTOCTree(n.Children, basePath),
 		})
 	}
 	return out
+}
+
+func renderTOCHTML(items []tocItem, activeSlug string) template.HTML {
+	var b strings.Builder
+	b.Grow(len(items) * 256)
+	writeTOCListHTML(&b, items, activeSlug)
+	return template.HTML(b.String())
+}
+
+func writeTOCListHTML(b *strings.Builder, items []tocItem, activeSlug string) {
+	b.WriteString("<ul class=\"dw-toc-list\">")
+	for i := range items {
+		item := &items[i]
+		b.WriteString("\n  <li class=\"dw-toc-item\">\n    <a class=\"dw-toc-link")
+		if item.Slug == activeSlug {
+			b.WriteString(" active\" href=\"")
+			b.WriteString(item.EscURL)
+			b.WriteString("\" aria-current=\"page\">")
+		} else {
+			b.WriteString("\" href=\"")
+			b.WriteString(item.EscURL)
+			b.WriteString("\">")
+		}
+		b.WriteString(item.EscTitle)
+		b.WriteString("</a>")
+		if len(item.Children) > 0 {
+			b.WriteString("\n    ")
+			writeTOCListHTML(b, item.Children, activeSlug)
+		}
+		b.WriteString("\n  </li>")
+	}
+	b.WriteString("\n</ul>")
+}
+
+func renderCachedFilesSidebarHTML(codeURL string, files []codeFileSummary) template.HTML {
+	var b strings.Builder
+	b.Grow(len(files) * 180)
+	escCodeURL := html.EscapeString(codeURL)
+	for _, f := range files {
+		escPath := html.EscapeString(f.Path)
+		qPath := url.QueryEscape(f.Path)
+		b.WriteString("\n          <li class=\"dw-file-item\" data-file-path=\"")
+		b.WriteString(escPath)
+		b.WriteString("\">\n            <a class=\"dw-file-link\" href=\"")
+		b.WriteString(escCodeURL)
+		b.WriteString("?file=")
+		b.WriteString(qPath)
+		b.WriteString("\" data-code-file=\"")
+		b.WriteString(escPath)
+		b.WriteString("\">\n              <span class=\"dw-file-path\">")
+		b.WriteString(escPath)
+		b.WriteString("</span>")
+		if f.Cited {
+			b.WriteString("<span class=\"dw-cited-badge\">Cited</span>")
+		}
+		b.WriteString("\n            </a>\n          </li>")
+	}
+	return template.HTML(b.String())
+}
+
+func renderUncachedFilesSidebarHTML(codeURL string, citedFiles []string) template.HTML {
+	var b strings.Builder
+	b.Grow(len(citedFiles) * 200)
+	escCodeURL := html.EscapeString(codeURL)
+	for _, f := range citedFiles {
+		escPath := html.EscapeString(f)
+		qPath := url.QueryEscape(f)
+		b.WriteString("\n          <li class=\"dw-file-item\">\n            <a class=\"dw-file-link\" href=\"")
+		b.WriteString(escCodeURL)
+		b.WriteString("?file=")
+		b.WriteString(qPath)
+		b.WriteString("\" data-uncached-file=\"")
+		b.WriteString(escPath)
+		b.WriteString("\">\n              <span class=\"dw-file-path\">")
+		b.WriteString(escPath)
+		b.WriteString("</span>\n              <span class=\"dw-cited-badge\">Cited</span>\n            </a>\n          </li>")
+	}
+	return template.HTML(b.String())
+}
+
+func renderUncachedGHListHTML(owner, repo, commitHash string, citedFiles []string) template.HTML {
+	var b strings.Builder
+	b.Grow(len(citedFiles) * 220)
+	escPrefix := "gh api repos/" + html.EscapeString(owner) + "/" + html.EscapeString(repo) + "/contents/"
+	escSuffix := "?ref=" + html.EscapeString(commitHash) + " -q .content | base64 -d"
+	for _, f := range citedFiles {
+		escPath := html.EscapeString(f)
+		b.WriteString("\n          <li class=\"dw-uncached-item\">\n            <div class=\"dw-uncached-file-name\"><code>")
+		b.WriteString(escPath)
+		b.WriteString("</code></div>\n            <div class=\"dw-gh-block\">\n              <pre class=\"dw-gh-cmd\">")
+		b.WriteString(escPrefix)
+		b.WriteString(escPath)
+		b.WriteString(escSuffix)
+		b.WriteString("</pre>\n              <button type=\"button\" class=\"dw-copy-btn\" data-copy-prev>Copy</button>\n            </div>\n          </li>")
+	}
+	return template.HTML(b.String())
 }
 
 var (
@@ -196,7 +301,7 @@ const articleHTMLTemplate = `<!DOCTYPE html>
   <div class="dw-layout">
     <aside class="dw-sidebar" id="dw-sidebar" aria-label="Table of contents">
       <nav class="dw-sidebar-nav">
-        {{template "toc-list" .TOC}}
+        {{.TOCHTML}}
       </nav>
     </aside>
     <main class="dw-main">
@@ -255,31 +360,15 @@ const codeHTMLTemplate = `<!DOCTYPE html>
       </div>
       {{- if .HasCodeCache}}
       <div class="dw-sidebar-section">
-        <div class="dw-otp-title">Cached files ({{len .Files}})</div>
+        <div class="dw-otp-title">Cached files ({{.FilesCount}})</div>
         <input type="search" id="dw-file-filter" class="dw-file-filter" placeholder="Filter files..." aria-label="Filter files">
-        <ul class="dw-file-list" id="dw-file-list">
-          {{- range .Files}}
-          <li class="dw-file-item" data-file-path="{{.Path}}">
-            <a class="dw-file-link" href="{{$.CodeURL}}?file={{.Path | urlquery}}" data-code-file="{{.Path}}">
-              <span class="dw-file-path">{{.Path}}</span>
-              {{- if .Cited}}<span class="dw-cited-badge">Cited</span>{{end}}
-            </a>
-          </li>
-          {{- end}}
+        <ul class="dw-file-list" id="dw-file-list">{{.SidebarListHTML}}
         </ul>
       </div>
       {{- else}}
       <div class="dw-sidebar-section">
-        <div class="dw-otp-title">Cited files ({{len .CitedFiles}})</div>
-        <ul class="dw-file-list">
-          {{- range .CitedFiles}}
-          <li class="dw-file-item">
-            <a class="dw-file-link" href="{{$.CodeURL}}?file={{. | urlquery}}" data-uncached-file="{{.}}">
-              <span class="dw-file-path">{{.}}</span>
-              <span class="dw-cited-badge">Cited</span>
-            </a>
-          </li>
-          {{- end}}
+        <div class="dw-otp-title">Cited files ({{.CitedFilesCount}})</div>
+        <ul class="dw-file-list">{{.SidebarListHTML}}
         </ul>
       </div>
       {{- end}}
@@ -305,18 +394,9 @@ const codeHTMLTemplate = `<!DOCTYPE html>
           <pre class="dw-gh-cmd" id="dw-gh-selected-cmd">gh repo clone {{.Owner}}/{{.Repo}} &amp;&amp; cd {{.Repo}} &amp;&amp; git checkout {{.CommitHash}}</pre>
           <button type="button" class="dw-copy-btn" data-copy-target="dw-gh-selected-cmd">Copy</button>
         </div>
-        {{- if .CitedFiles}}
+        {{- if .CitedFilesCount}}
         <h2>Cited source files</h2>
-        <ul class="dw-uncached-list">
-          {{- range .CitedFiles}}
-          <li class="dw-uncached-item">
-            <div class="dw-uncached-file-name"><code>{{.}}</code></div>
-            <div class="dw-gh-block">
-              <pre class="dw-gh-cmd">gh api repos/{{$.Owner}}/{{$.Repo}}/contents/{{.}}?ref={{$.CommitHash}} -q .content | base64 -d</pre>
-              <button type="button" class="dw-copy-btn" data-copy-prev>Copy</button>
-            </div>
-          </li>
-          {{- end}}
+        <ul class="dw-uncached-list">{{.UncachedListHTML}}
         </ul>
         {{- end}}
       </div>

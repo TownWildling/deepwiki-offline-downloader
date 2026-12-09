@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -67,11 +68,12 @@ func (a *Archive) Fingerprint() string {
 	if a == nil {
 		return ""
 	}
+	var zero [1]byte
 	h := sha256.New()
 	if rawManifest, err := json.Marshal(a.Manifest); err == nil {
 		_, _ = h.Write(rawManifest)
 	}
-	_, _ = h.Write([]byte{0})
+	_, _ = h.Write(zero[:])
 
 	articleKeys := make([]string, 0, len(a.Articles))
 	for k := range a.Articles {
@@ -79,10 +81,10 @@ func (a *Archive) Fingerprint() string {
 	}
 	sort.Strings(articleKeys)
 	for _, k := range articleKeys {
-		_, _ = h.Write([]byte(k))
-		_, _ = h.Write([]byte{0})
-		_, _ = h.Write([]byte(a.Articles[k]))
-		_, _ = h.Write([]byte{0})
+		_, _ = io.WriteString(h, k)
+		_, _ = h.Write(zero[:])
+		_, _ = io.WriteString(h, a.Articles[k])
+		_, _ = h.Write(zero[:])
 	}
 
 	assetKeys := make([]string, 0, len(a.Assets))
@@ -91,10 +93,10 @@ func (a *Archive) Fingerprint() string {
 	}
 	sort.Strings(assetKeys)
 	for _, k := range assetKeys {
-		_, _ = h.Write([]byte(k))
-		_, _ = h.Write([]byte{0})
+		_, _ = io.WriteString(h, k)
+		_, _ = h.Write(zero[:])
 		_, _ = h.Write(a.Assets[k])
-		_, _ = h.Write([]byte{0})
+		_, _ = h.Write(zero[:])
 	}
 
 	return hex.EncodeToString(h.Sum(nil))

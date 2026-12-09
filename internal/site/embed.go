@@ -3,6 +3,7 @@ package site
 import (
 	"embed"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -20,18 +21,35 @@ func writeEmbeddedAssets(outDir, chromaCSS string) error {
 		if d.IsDir() {
 			return os.MkdirAll(dest, 0o755)
 		}
-		data, err := embeddedAssets.ReadFile(p)
-		if err != nil {
-			return fmt.Errorf("read embedded asset %s: %w", p, err)
-		}
 		if p == "assets/style.css" && chromaCSS != "" {
-			data = append(data, []byte("\n"+chromaCSS)...)
+			data, err := embeddedAssets.ReadFile(p)
+			if err != nil {
+				return fmt.Errorf("read embedded asset %s: %w", p, err)
+			}
+			combined := make([]byte, 0, len(data)+1+len(chromaCSS))
+			combined = append(combined, data...)
+			combined = append(combined, '\n')
+			combined = append(combined, chromaCSS...)
+			if err := os.WriteFile(dest, combined, 0o644); err != nil {
+				return fmt.Errorf("write asset %s: %w", dest, err)
+			}
+			return nil
 		}
-		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-			return fmt.Errorf("create asset dir for %s: %w", dest, err)
+		f, err := embeddedAssets.Open(p)
+		if err != nil {
+			return fmt.Errorf("open embedded asset %s: %w", p, err)
 		}
-		if err := os.WriteFile(dest, data, 0o644); err != nil {
+		defer f.Close()
+		out, err := os.Create(dest)
+		if err != nil {
+			return fmt.Errorf("create asset %s: %w", dest, err)
+		}
+		if _, err := io.Copy(out, f); err != nil {
+			_ = out.Close()
 			return fmt.Errorf("write asset %s: %w", dest, err)
+		}
+		if err := out.Close(); err != nil {
+			return fmt.Errorf("close asset %s: %w", dest, err)
 		}
 		return nil
 	})

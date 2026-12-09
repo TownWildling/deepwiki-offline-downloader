@@ -1,7 +1,6 @@
 package citation
 
 import (
-	"fmt"
 	"path"
 	"sort"
 	"strconv"
@@ -33,31 +32,76 @@ type SnippetKey struct {
 	EndLine   int
 }
 
-func asciiToLower(s string) string {
-	var b strings.Builder
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= 'A' && c <= 'Z' {
-			if b.Len() == 0 {
-				b.Grow(len(s))
-				b.WriteString(s[:i])
-			}
-			b.WriteByte(c + ('a' - 'A'))
-		} else if b.Len() > 0 {
-			b.WriteByte(c)
+func lowerASCIIByte(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+func hasPrefixFoldASCII(s, lowerPrefix string) bool {
+	if len(s) < len(lowerPrefix) {
+		return false
+	}
+	for i := 0; i < len(lowerPrefix); i++ {
+		if lowerASCIIByte(s[i]) != lowerPrefix[i] {
+			return false
 		}
 	}
-	if b.Len() == 0 {
-		return s
+	return true
+}
+
+func equalFoldASCII(s, lowerTarget string) bool {
+	if len(s) != len(lowerTarget) {
+		return false
 	}
-	return b.String()
+	for i := 0; i < len(lowerTarget); i++ {
+		if lowerASCIIByte(s[i]) != lowerTarget[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// indexFoldASCII finds the first index of an all-lowercase ASCII needle in s.
+func indexFoldASCII(s, lowerNeedle string) int {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return 0
+	}
+	if n > len(s) {
+		return -1
+	}
+	first := lowerNeedle[0]
+	firstUpper := first
+	if first >= 'a' && first <= 'z' {
+		firstUpper = first - ('a' - 'A')
+	}
+	limit := len(s) - n
+	for i := 0; i <= limit; i++ {
+		c := s[i]
+		if c != first && c != firstUpper {
+			continue
+		}
+		match := true
+		for j := 1; j < n; j++ {
+			if lowerASCIIByte(s[i+j]) != lowerNeedle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return i
+		}
+	}
+	return -1
 }
 
 // ExtractRelevantSourceFiles removes any DeepWiki "Relevant source files" <details>
 // block from md and returns the cleaned markdown body alongside the extracted block(s).
 func ExtractRelevantSourceFiles(md string) (body string, sourcesBlock string) {
-	lower := asciiToLower(md)
-	if !strings.Contains(lower, "relevant source files") || !strings.Contains(lower, "<details>") {
+	firstDetails := indexFoldASCII(md, "<details>")
+	if firstDetails == -1 || indexFoldASCII(md[firstDetails:], "relevant source files") == -1 {
 		return md, ""
 	}
 
@@ -65,30 +109,36 @@ func ExtractRelevantSourceFiles(md string) (body string, sourcesBlock string) {
 		cleaned   strings.Builder
 		extracted []string
 		pos       int
+		searchPos = firstDetails
 	)
-	for pos < len(md) {
-		rel := strings.Index(lower[pos:], "<details>")
-		if rel == -1 {
-			break
+	for searchPos < len(md) {
+		var detailsStart int
+		if searchPos == firstDetails && len(extracted) == 0 && pos == 0 {
+			detailsStart = firstDetails
+		} else {
+			rel := indexFoldASCII(md[searchPos:], "<details>")
+			if rel == -1 {
+				break
+			}
+			detailsStart = searchPos + rel
 		}
-		detailsStart := pos + rel
-		closeRel := strings.Index(lower[detailsStart:], "</details>")
+		closeRel := indexFoldASCII(md[detailsStart:], "</details>")
 		if closeRel == -1 {
 			break
 		}
 		detailsEnd := detailsStart + closeRel + len("</details>")
 
 		// Check if this <details> block has <summary>Relevant source files</summary>.
-		inner := lower[detailsStart+len("<details>") : detailsEnd-len("</details>")]
+		inner := md[detailsStart+len("<details>") : detailsEnd-len("</details>")]
 		trimmedInner := strings.TrimLeft(inner, " \t\r\n")
-		if !strings.HasPrefix(trimmedInner, "<summary>") {
-			pos = detailsEnd
+		if !hasPrefixFoldASCII(trimmedInner, "<summary>") {
+			searchPos = detailsEnd
 			continue
 		}
 		afterSummary := trimmedInner[len("<summary>"):]
-		sumClose := strings.Index(afterSummary, "</summary>")
-		if sumClose == -1 || strings.TrimSpace(afterSummary[:sumClose]) != "relevant source files" {
-			pos = detailsEnd
+		sumClose := indexFoldASCII(afterSummary, "</summary>")
+		if sumClose == -1 || !equalFoldASCII(strings.TrimSpace(afterSummary[:sumClose]), "relevant source files") {
+			searchPos = detailsEnd
 			continue
 		}
 
@@ -109,6 +159,7 @@ func ExtractRelevantSourceFiles(md string) (body string, sourcesBlock string) {
 		cleaned.WriteString("\n\n")
 		extracted = append(extracted, strings.TrimSpace(md[matchStart:matchEnd]))
 		pos = matchEnd
+		searchPos = matchEnd
 	}
 
 	if len(extracted) == 0 {
@@ -146,6 +197,46 @@ func RewriteMarkdown(md string, fn func(c Citation) string) string {
 		}
 		return strings.Join(parts, " ")
 	}, true)
+}
+
+// RewriteMarkdownDual rewrites all code citations into two outputs in a single parse pass.
+func RewriteMarkdownDual(md string, fn func(c Citation) (string, string)) (string, string) {
+	var outA, outB strings.Builder
+	outA.Grow(len(md))
+	outB.Grow(len(md))
+
+	onMatch := func(cits []Citation) (string, string) {
+		if len(cits) == 1 {
+			return fn(cits[0])
+		}
+		var a, b strings.Builder
+		for i, c := range cits {
+			if i > 0 {
+				a.WriteByte(' ')
+				b.WriteByte(' ')
+			}
+			ra, rb := fn(c)
+			a.WriteString(ra)
+			b.WriteString(rb)
+		}
+		return a.String(), b.String()
+	}
+
+	scanLinesWithContext(md, func(line, nl, contextFile string, inFence bool) {
+		if inFence || strings.IndexByte(line, '[') == -1 {
+			outA.WriteString(line)
+			outA.WriteString(nl)
+			outB.WriteString(line)
+			outB.WriteString(nl)
+			return
+		}
+		ra, rb := scanLineDual(line, contextFile, onMatch)
+		outA.WriteString(ra)
+		outA.WriteString(nl)
+		outB.WriteString(rb)
+		outB.WriteString(nl)
+	})
+	return outA.String(), outB.String()
 }
 
 // CollectCitedFiles returns a sorted, deduplicated list of repo-relative file paths
@@ -203,12 +294,73 @@ func scanMarkdown(md string, onMatch func([]Citation) string, rewrite bool) stri
 		out.Grow(len(md))
 	}
 
-	rawLines := splitLinesKeepNL(md)
-	contextFiles := computeBareLineContextFiles(rawLines)
+	scanLinesWithContext(md, func(line, nl, contextFile string, inFence bool) {
+		if inFence {
+			if rewrite {
+				out.WriteString(line)
+				out.WriteString(nl)
+			}
+			return
+		}
+		if strings.IndexByte(line, '[') == -1 {
+			if rewrite {
+				out.WriteString(line)
+				out.WriteString(nl)
+			}
+			return
+		}
+		rewrittenLine := scanLine(line, contextFile, onMatch, rewrite)
+		if rewrite {
+			out.WriteString(rewrittenLine)
+			out.WriteString(nl)
+		}
+	})
 
+	if rewrite {
+		return out.String()
+	}
+	return ""
+}
+
+func scanLinesWithContext(md string, visit func(line, nl, contextFile string, inFence bool)) {
 	var fenceChar byte
 	var fenceLen int
 
+	if !strings.Contains(md, "Sources:") {
+		i := 0
+		for i < len(md) {
+			lineEnd := strings.IndexByte(md[i:], '\n')
+			var line, nl string
+			if lineEnd == -1 {
+				line = md[i:]
+				i = len(md)
+			} else {
+				line = md[i : i+lineEnd]
+				nl = "\n"
+				i += lineEnd + 1
+			}
+			trimmedCR := strings.TrimSuffix(line, "\r")
+			if fenceChar != 0 {
+				if isClosingFence(trimmedCR, fenceChar, fenceLen) {
+					fenceChar = 0
+					fenceLen = 0
+				}
+				visit(line, nl, "", true)
+				continue
+			}
+			if ch, n := openingFence(trimmedCR); n > 0 {
+				fenceChar = ch
+				fenceLen = n
+				visit(line, nl, "", true)
+				continue
+			}
+			visit(line, nl, "", false)
+		}
+		return
+	}
+
+	rawLines := splitLinesKeepNL(md)
+	contextFiles := computeBareLineContextFiles(rawLines)
 	for idx, entry := range rawLines {
 		line := entry.text
 		nl := entry.nl
@@ -218,34 +370,17 @@ func scanMarkdown(md string, onMatch func([]Citation) string, rewrite bool) stri
 				fenceChar = 0
 				fenceLen = 0
 			}
-			if rewrite {
-				out.WriteString(line)
-				out.WriteString(nl)
-			}
+			visit(line, nl, "", true)
 			continue
 		}
-
 		if ch, n := openingFence(trimmedCR); n > 0 {
 			fenceChar = ch
 			fenceLen = n
-			if rewrite {
-				out.WriteString(line)
-				out.WriteString(nl)
-			}
+			visit(line, nl, "", true)
 			continue
 		}
-
-		rewrittenLine := scanLine(line, contextFiles[idx], onMatch, rewrite)
-		if rewrite {
-			out.WriteString(rewrittenLine)
-			out.WriteString(nl)
-		}
+		visit(line, nl, contextFiles[idx], false)
 	}
-
-	if rewrite {
-		return out.String()
-	}
-	return ""
 }
 
 type mdLine struct {
@@ -254,7 +389,7 @@ type mdLine struct {
 }
 
 func splitLinesKeepNL(md string) []mdLine {
-	var lines []mdLine
+	lines := make([]mdLine, 0, strings.Count(md, "\n")+1)
 	i := 0
 	for i < len(md) {
 		lineEnd := strings.IndexByte(md[i:], '\n')
@@ -375,9 +510,8 @@ func isClosingFence(line string, ch byte, minLen int) bool {
 
 func scanLine(line, contextFile string, onMatch func([]Citation) string, rewrite bool) string {
 	var out strings.Builder
-	if rewrite {
-		out.Grow(len(line))
-	}
+	copied := 0
+	matched := false
 
 	i := 0
 	for i < len(line) {
@@ -389,15 +523,8 @@ func scanLine(line, contextFile string, onMatch func([]Citation) string, rewrite
 			}
 			closeIdx := findClosingBackticks(line, i+ticks, ticks)
 			if closeIdx != -1 {
-				end := closeIdx + ticks
-				if rewrite {
-					out.WriteString(line[i:end])
-				}
-				i = end
+				i = closeIdx + ticks
 				continue
-			}
-			if rewrite {
-				out.WriteString(line[i : i+ticks])
 			}
 			i += ticks
 			continue
@@ -405,9 +532,6 @@ func scanLine(line, contextFile string, onMatch func([]Citation) string, rewrite
 
 		// Skip image links [url].
 		if line[i] == '!' && i+1 < len(line) && line[i+1] == '[' {
-			if rewrite {
-				out.WriteString("![")
-			}
 			i += 2
 			continue
 		}
@@ -419,7 +543,13 @@ func scanLine(line, contextFile string, onMatch func([]Citation) string, rewrite
 				if cits := parseLinkCitation(raw, label, href, contextFile); len(cits) > 0 {
 					repl := onMatch(cits)
 					if rewrite {
+						if !matched {
+							out.Grow(len(line) + len(repl))
+							matched = true
+						}
+						out.WriteString(line[copied:i])
 						out.WriteString(repl)
+						copied = end
 					}
 					i = end
 					continue
@@ -427,16 +557,78 @@ func scanLine(line, contextFile string, onMatch func([]Citation) string, rewrite
 			}
 		}
 
-		if rewrite {
-			out.WriteByte(line[i])
-		}
 		i++
 	}
 
-	if rewrite {
-		return out.String()
+	if !rewrite {
+		return ""
 	}
-	return ""
+	if !matched {
+		return line
+	}
+	out.WriteString(line[copied:])
+	return out.String()
+}
+
+func scanLineDual(line, contextFile string, onMatch func([]Citation) (string, string)) (string, string) {
+	var outA, outB strings.Builder
+	copied := 0
+	matched := false
+
+	i := 0
+	for i < len(line) {
+		if line[i] == '`' {
+			ticks := 0
+			for i+ticks < len(line) && line[i+ticks] == '`' {
+				ticks++
+			}
+			closeIdx := findClosingBackticks(line, i+ticks, ticks)
+			if closeIdx != -1 {
+				i = closeIdx + ticks
+				continue
+			}
+			i += ticks
+			continue
+		}
+
+		if line[i] == '!' && i+1 < len(line) && line[i+1] == '[' {
+			i += 2
+			continue
+		}
+
+		if line[i] == '[' {
+			label, href, end, ok := parseMarkdownLink(line, i)
+			if ok {
+				raw := line[i:end]
+				if cits := parseLinkCitation(raw, label, href, contextFile); len(cits) > 0 {
+					ra, rb := onMatch(cits)
+					if !matched {
+						outA.Grow(len(line) + len(ra))
+						outB.Grow(len(line) + len(rb))
+						matched = true
+					}
+					seg := line[copied:i]
+					outA.WriteString(seg)
+					outA.WriteString(ra)
+					outB.WriteString(seg)
+					outB.WriteString(rb)
+					copied = end
+					i = end
+					continue
+				}
+			}
+		}
+
+		i++
+	}
+
+	if !matched {
+		return line, line
+	}
+	rest := line[copied:]
+	outA.WriteString(rest)
+	outB.WriteString(rest)
+	return outA.String(), outB.String()
 }
 
 func findClosingBackticks(s string, start, count int) int {
@@ -557,9 +749,9 @@ func parseEmptyHrefCitation(raw, label, contextFile string) []Citation {
 			}
 			out := make([]Citation, 0, len(ranges))
 			for _, r := range ranges {
-				itemLabel := fmt.Sprintf("%s:%d", cleaned, r.start)
+				itemLabel := cleaned + ":" + strconv.Itoa(r.start)
 				if r.end != r.start {
-					itemLabel = fmt.Sprintf("%s:%d-%d", cleaned, r.start, r.end)
+					itemLabel += "-" + strconv.Itoa(r.end)
 				}
 				out = append(out, Citation{
 					Raw:       raw,
@@ -579,9 +771,9 @@ func parseEmptyHrefCitation(raw, label, contextFile string) []Citation {
 		if ranges, ok := parseLineRanges(label); ok {
 			out := make([]Citation, 0, len(ranges))
 			for _, r := range ranges {
-				itemLabel := fmt.Sprintf("%d", r.start)
+				itemLabel := strconv.Itoa(r.start)
 				if r.end != r.start {
-					itemLabel = fmt.Sprintf("%d-%d", r.start, r.end)
+					itemLabel += "-" + strconv.Itoa(r.end)
 				}
 				out = append(out, Citation{
 					Raw:       raw,

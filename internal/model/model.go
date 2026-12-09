@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -102,11 +103,11 @@ func Build(opts Options) (*Summary, error) {
 		return nil, err
 	}
 
-	if err := writeArticlesAndFull(outDir, manifest, flatTOC, tocArticles, idToSlug, opts.Cache, hasCache); err != nil {
+	snippets, err := writeArticlesAndFull(outDir, manifest, flatTOC, tocArticles, idToSlug, opts.Cache, hasCache)
+	if err != nil {
 		return nil, err
 	}
 
-	snippets := citation.CollectSnippets(tocArticles)
 	summary.SnippetCount = len(snippets)
 	if err := writeSnippets(outDir, manifest, snippets, opts.Cache, hasCache, missingSet); err != nil {
 		return nil, err
@@ -190,79 +191,167 @@ func writeArticlesAndFull(
 	idToSlug map[string]string,
 	cache *codecache.Result,
 	hasCache bool,
-) error {
+) ([]citation.SnippetKey, error) {
 	mdDir := filepath.Join(outDir, "md")
 	if err := os.MkdirAll(mdDir, 0o755); err != nil {
-		return fmt.Errorf("model: create md directory: %w", err)
+		return nil, fmt.Errorf("model: create md directory: %w", err)
 	}
 
+	fullParts := make([]string, len(flatTOC))
+	articleSnippets := make([][]citation.SnippetKey, len(flatTOC))
+
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > len(flatTOC) {
+		workers = len(flatTOC)
+	}
+
+	jobCh := make(chan int, len(flatTOC))
+	for idx := range flatTOC {
+		jobCh <- idx
+	}
+	close(jobCh)
+
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+	)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobCh {
+				node := flatTOC[idx]
+				raw := tocArticles[node.Slug]
+				rewrittenMD, rewrittenFull, snips := rewriteArticleDual(raw, idToSlug, cache, hasCache)
+				outPath := filepath.Join(mdDir, node.Slug+".md")
+				if err := os.WriteFile(outPath, []byte(rewrittenMD), 0o644); err != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = fmt.Errorf("model: write article %q: %w", node.Slug, err)
+					}
+					errMu.Unlock()
+					return
+				}
+				fullParts[idx] = rewrittenFull
+				articleSnippets[idx] = snips
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+
+	totalFullLen := 512
+	for _, part := range fullParts {
+		totalFullLen += len(part) + 256
+	}
 	var full strings.Builder
+	full.Grow(totalFullLen)
 	fmt.Fprintf(&full, "# %s\n\n", manifest.Title)
 	fmt.Fprintf(&full, "Commit: `%s`\n", manifest.CommitHash)
 	fmt.Fprintf(&full, "GitHub: %s\n", manifest.GitHubURL)
 	fmt.Fprintf(&full, "DeepWiki: %s\n", manifest.DeepWikiURL)
 
-	for _, node := range flatTOC {
-		raw := tocArticles[node.Slug]
-		rewrittenMD := rewriteArticle(raw, idToSlug, cache, hasCache, "../", "")
-		outPath := filepath.Join(mdDir, node.Slug+".md")
-		if err := writeFileAtomic(outPath, []byte(rewrittenMD)); err != nil {
-			return fmt.Errorf("model: write article %q: %w", node.Slug, err)
+	for idx, node := range flatTOC {
+		full.WriteString("\n================================================================================\nArticle ")
+		full.WriteString(node.ID)
+		full.WriteString(": ")
+		full.WriteString(node.Title)
+		full.WriteString(" (md/")
+		full.WriteString(node.Slug)
+		full.WriteString(".md)\n================================================================================\n\n")
+		full.WriteString(strings.TrimRight(fullParts[idx], "\n"))
+		full.WriteByte('\n')
+	}
+
+	if err := os.WriteFile(filepath.Join(outDir, "llms-full.txt"), []byte(full.String()), 0o644); err != nil {
+		return nil, fmt.Errorf("model: write llms-full.txt: %w", err)
+	}
+
+	seen := make(map[citation.SnippetKey]struct{})
+	for _, list := range articleSnippets {
+		for _, k := range list {
+			seen[k] = struct{}{}
 		}
-
-		rewrittenFull := rewriteArticle(raw, idToSlug, cache, hasCache, "", "md/")
-		fmt.Fprintf(&full, "\n================================================================================\n")
-		fmt.Fprintf(&full, "Article %s: %s (md/%s.md)\n", node.ID, node.Title, node.Slug)
-		fmt.Fprintf(&full, "================================================================================\n\n")
-		full.WriteString(strings.TrimRight(rewrittenFull, "\n"))
-		full.WriteString("\n")
 	}
-
-	if err := writeFileAtomic(filepath.Join(outDir, "llms-full.txt"), []byte(full.String())); err != nil {
-		return fmt.Errorf("model: write llms-full.txt: %w", err)
+	snippets := make([]citation.SnippetKey, 0, len(seen))
+	for k := range seen {
+		snippets = append(snippets, k)
 	}
-	return nil
+	sort.Slice(snippets, func(i, j int) bool {
+		if snippets[i].Path != snippets[j].Path {
+			return snippets[i].Path < snippets[j].Path
+		}
+		if snippets[i].StartLine != snippets[j].StartLine {
+			return snippets[i].StartLine < snippets[j].StartLine
+		}
+		return snippets[i].EndLine < snippets[j].EndLine
+	})
+	return snippets, nil
 }
 
-func rewriteArticle(
-	md string,
+func rewriteArticleDual(
+	raw string,
 	idToSlug map[string]string,
 	cache *codecache.Result,
 	hasCache bool,
-	rootPrefix string,
-	articlePrefix string,
-) string {
-	md, _ = citation.ExtractRelevantSourceFiles(md)
-	rewritten := citation.RewriteMarkdown(md, func(c citation.Citation) string {
+) (string, string, []citation.SnippetKey) {
+	bodyMD, sourcesMD := citation.ExtractRelevantSourceFiles(raw)
+	var snips []citation.SnippetKey
+	mdOut, fullOut := citation.RewriteMarkdownDual(bodyMD, func(c citation.Citation) (string, string) {
 		switch c.Kind {
 		case citation.KindRange:
+			snips = append(snips, citation.SnippetKey{
+				Path:      c.Path,
+				StartLine: c.StartLine,
+				EndLine:   c.EndLine,
+			})
 			base := path.Base(c.Path)
+			startStr := strconv.Itoa(c.StartLine)
+			endStr := strconv.Itoa(c.EndLine)
 			var label string
 			if c.StartLine == c.EndLine {
-				label = fmt.Sprintf("%s L%d", base, c.StartLine)
+				label = base + " L" + startStr
 			} else {
-				label = fmt.Sprintf("%s L%d-%d", base, c.StartLine, c.EndLine)
+				label = base + " L" + startStr + "-" + endStr
 			}
-			target := fmt.Sprintf("%ssnippets/%s/L%d-L%d.md", rootPrefix, c.Path, c.StartLine, c.EndLine)
-			return fmt.Sprintf("[%s](%s)", label, target)
+			suffix := "snippets/" + c.Path + "/L" + startStr + "-L" + endStr + ".md"
+			return "[" + label + "](../" + suffix + ")", "[" + label + "](" + suffix + ")"
 		case citation.KindFile:
 			label := c.Label
 			if label == "" {
 				label = c.Path
 			}
 			if hasCache && cache != nil && cache.CitedFiles[c.Path] {
-				return fmt.Sprintf("[%s](%scode/%s)", label, rootPrefix, c.Path)
+				return "[" + label + "](../code/" + c.Path + ")", "[" + label + "](code/" + c.Path + ")"
 			}
-			return fmt.Sprintf("[%s](%s)", label, c.Path)
+			link := "[" + label + "](" + c.Path + ")"
+			return link, link
 		default:
-			return c.Raw
+			return c.Raw, c.Raw
 		}
 	})
-	return rewriteSectionLinks(rewritten, idToSlug, articlePrefix)
+	if sourcesMD != "" {
+		for _, c := range citation.ParseMarkdown(sourcesMD) {
+			if c.Kind == citation.KindRange {
+				snips = append(snips, citation.SnippetKey{
+					Path:      c.Path,
+					StartLine: c.StartLine,
+					EndLine:   c.EndLine,
+				})
+			}
+		}
+	}
+	return rewriteSectionLinks(mdOut, idToSlug, ""), rewriteSectionLinks(fullOut, idToSlug, "md/"), snips
 }
 
 func rewriteSectionLinks(md string, idToSlug map[string]string, articlePrefix string) string {
-	if len(idToSlug) == 0 {
+	if len(idToSlug) == 0 || !strings.Contains(md, "#") || !strings.Contains(md, "](") {
 		return md
 	}
 	var out strings.Builder
@@ -303,7 +392,11 @@ func rewriteSectionLinks(md string, idToSlug map[string]string, articlePrefix st
 			continue
 		}
 
-		out.WriteString(rewriteSectionLinksLine(line, idToSlug, articlePrefix))
+		if strings.IndexByte(line, '#') != -1 && strings.Contains(line, "](") {
+			out.WriteString(rewriteSectionLinksLine(line, idToSlug, articlePrefix))
+		} else {
+			out.WriteString(line)
+		}
 		out.WriteString(nl)
 	}
 	return out.String()

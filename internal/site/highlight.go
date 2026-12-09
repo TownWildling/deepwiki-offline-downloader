@@ -18,37 +18,52 @@ import (
 	"github.com/yuin/goldmark/util"
 )
 
+var (
+	chromaCSSOnce sync.Once
+	chromaCSSVal  string
+	chromaCSSErr  error
+
+	blockHTMLFormatter = chromahtml.New(chromahtml.WithClasses(true))
+	lineHTMLFormatter  = chromahtml.New(
+		chromahtml.WithClasses(true),
+		chromahtml.PreventSurroundingPre(true),
+	)
+)
+
 // generateChromaCSS emits both dark (github-dark) and light (github) Chroma token CSS
 // scoped under .dark and .light selectors.
 func generateChromaCSS() (string, error) {
-	fmttr := chromahtml.New(chromahtml.WithClasses(true))
+	chromaCSSOnce.Do(func() {
+		darkStyle := styles.Get("github-dark")
+		if darkStyle == nil {
+			darkStyle = styles.Fallback
+		}
+		var darkBuf bytes.Buffer
+		if err := blockHTMLFormatter.WriteCSS(&darkBuf, darkStyle); err != nil {
+			chromaCSSErr = fmt.Errorf("write dark chroma css: %w", err)
+			return
+		}
 
-	darkStyle := styles.Get("github-dark")
-	if darkStyle == nil {
-		darkStyle = styles.Fallback
-	}
-	var darkBuf bytes.Buffer
-	if err := fmttr.WriteCSS(&darkBuf, darkStyle); err != nil {
-		return "", fmt.Errorf("write dark chroma css: %w", err)
-	}
+		lightStyle := styles.Get("github")
+		if lightStyle == nil {
+			lightStyle = styles.Fallback
+		}
+		var lightBuf bytes.Buffer
+		if err := blockHTMLFormatter.WriteCSS(&lightBuf, lightStyle); err != nil {
+			chromaCSSErr = fmt.Errorf("write light chroma css: %w", err)
+			return
+		}
 
-	lightStyle := styles.Get("github")
-	if lightStyle == nil {
-		lightStyle = styles.Fallback
-	}
-	var lightBuf bytes.Buffer
-	if err := fmttr.WriteCSS(&lightBuf, lightStyle); err != nil {
-		return "", fmt.Errorf("write light chroma css: %w", err)
-	}
-
-	var out strings.Builder
-	out.WriteString("/* Chroma syntax highlighting: github-dark (.dark) and github (.light) */\n")
-	out.WriteString(scopeChromaCSS(darkBuf.String(), ".dark"))
-	out.WriteByte('\n')
-	out.WriteString(scopeChromaCSS(lightBuf.String(), ".light"))
-	out.WriteString("\n.dark .chroma { background-color: var(--code-bg); color: var(--fg); }\n")
-	out.WriteString(".light .chroma { background-color: var(--code-bg); color: var(--fg); }\n")
-	return out.String(), nil
+		var out strings.Builder
+		out.WriteString("/* Chroma syntax highlighting: github-dark (.dark) and github (.light) */\n")
+		out.WriteString(scopeChromaCSS(darkBuf.String(), ".dark"))
+		out.WriteByte('\n')
+		out.WriteString(scopeChromaCSS(lightBuf.String(), ".light"))
+		out.WriteString("\n.dark .chroma { background-color: var(--code-bg); color: var(--fg); }\n")
+		out.WriteString(".light .chroma { background-color: var(--code-bg); color: var(--fg); }\n")
+		chromaCSSVal = out.String()
+	})
+	return chromaCSSVal, chromaCSSErr
 }
 
 func scopeChromaCSS(raw, prefix string) string {
@@ -84,11 +99,7 @@ func scopeChromaCSS(raw, prefix string) string {
 
 // highlightCodeBlock syntax-highlights a fenced code block using Chroma CSS classes.
 func highlightCodeBlock(code, lang string) (string, string) {
-	lexer := lexers.Get(strings.TrimSpace(lang))
-	if lexer == nil {
-		lexer = lexers.Fallback
-	}
-	lexer = chroma.Coalesce(lexer)
+	lexer := cachedLexerByName(lang)
 
 	langName := ""
 	if cfg := lexer.Config(); cfg != nil {
@@ -99,9 +110,9 @@ func highlightCodeBlock(code, lang string) (string, string) {
 	if err != nil {
 		return "<pre class=\"chroma\"><code>" + html.EscapeString(code) + "</code></pre>", langName
 	}
-	formatter := chromahtml.New(chromahtml.WithClasses(true))
 	var buf bytes.Buffer
-	if err := formatter.Format(&buf, styles.Fallback, iter); err != nil {
+	buf.Grow(len(code) * 2)
+	if err := blockHTMLFormatter.Format(&buf, styles.Fallback, iter); err != nil {
 		return "<pre class=\"chroma\"><code>" + html.EscapeString(code) + "</code></pre>", langName
 	}
 	return buf.String(), langName
@@ -124,6 +135,9 @@ type globCandidate struct {
 }
 
 type fastLexerIndex struct {
+	byName       map[string]chroma.Lexer
+	byAlias      map[string]chroma.Lexer
+	fallback     chroma.Lexer
 	primaryExact map[string]lexerCandidate
 	primaryExt   map[string]lexerCandidate
 	primaryGlobs []globCandidate
@@ -135,6 +149,9 @@ type fastLexerIndex struct {
 func initLexerIndex() {
 	lexerIndexOnce.Do(func() {
 		idx := fastLexerIndex{
+			byName:       make(map[string]chroma.Lexer, 512),
+			byAlias:      make(map[string]chroma.Lexer, 1024),
+			fallback:     chroma.Coalesce(lexers.Fallback),
 			primaryExact: make(map[string]lexerCandidate, 128),
 			primaryExt:   make(map[string]lexerCandidate, 512),
 			aliasExact:   make(map[string]lexerCandidate, 64),
@@ -167,6 +184,18 @@ func initLexerIndex() {
 				prio = 1
 			}
 			coalesced := chroma.Coalesce(rawLexer)
+			if cfg.Name != "" {
+				nameKey := strings.ToLower(cfg.Name)
+				if _, exists := idx.byName[nameKey]; !exists {
+					idx.byName[nameKey] = coalesced
+				}
+			}
+			for _, alias := range cfg.Aliases {
+				aliasKey := strings.ToLower(alias)
+				if _, exists := idx.byAlias[aliasKey]; !exists {
+					idx.byAlias[aliasKey] = coalesced
+				}
+			}
 			for _, pat := range cfg.Filenames {
 				addPattern(pat, coalesced, prio, idx.primaryExact, idx.primaryExt, &idx.primaryGlobs)
 			}
@@ -176,6 +205,24 @@ func initLexerIndex() {
 		}
 		lexerIndex = idx
 	})
+}
+
+func cachedLexerByName(lang string) chroma.Lexer {
+	initLexerIndex()
+	key := strings.ToLower(strings.TrimSpace(lang))
+	if key == "" {
+		return lexerIndex.fallback
+	}
+	if l, ok := lexerIndex.byName[key]; ok {
+		return l
+	}
+	if l, ok := lexerIndex.byAlias[key]; ok {
+		return l
+	}
+	if l := cachedMatchLexer(key); l != nil {
+		return l
+	}
+	return lexerIndex.fallback
 }
 
 func matchGlobCandidates(base string, globs []globCandidate) chroma.Lexer {
@@ -258,7 +305,7 @@ func highlightFileLines(filePath, content string) (langName string, lines []stri
 		}
 	}
 	if lexer == nil {
-		lexer = chroma.Coalesce(lexers.Fallback)
+		lexer = lexerIndex.fallback
 	}
 	if cfg := lexer.Config(); cfg != nil && cfg.Name != "" {
 		langName = cfg.Name
@@ -289,10 +336,6 @@ func highlightFileLines(filePath, content string) (langName string, lines []stri
 
 	tokens := iter.Tokens()
 	lineTokens := splitTokensByLine(tokens)
-	formatter := chromahtml.New(
-		chromahtml.WithClasses(true),
-		chromahtml.PreventSurroundingPre(true),
-	)
 
 	out := make([]string, len(lineTokens))
 	var buf bytes.Buffer
@@ -302,7 +345,7 @@ func highlightFileLines(filePath, content string) (langName string, lines []stri
 			continue
 		}
 		buf.Reset()
-		if err := formatter.Format(&buf, styles.Fallback, chroma.Literator(lt...)); err != nil {
+		if err := lineHTMLFormatter.Format(&buf, styles.Fallback, chroma.Literator(lt...)); err != nil {
 			var plain strings.Builder
 			for _, t := range lt {
 				plain.WriteString(t.Value)
