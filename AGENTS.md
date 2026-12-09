@@ -27,7 +27,6 @@ bash scripts/build-all.sh
 
 ## Git and release rules
 
-- Keep the local Git identity set to `TownWildling`.
 - Do not commit personal paths, usernames, emails, tokens, or private repository names.
 - Use `sindresorhus/awesome` for documentation examples and test fixtures.
 - Tag releases with component prefixes: `builder/vX.Y.Z` and `extractor/vX.Y.Z`.
