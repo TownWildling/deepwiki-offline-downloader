@@ -1,168 +1,177 @@
 # DeepWiki Offline Downloader
 
-Download [DeepWiki](https://deepwiki.com/) repositories as portable `.zip` archives, then turn those archives into an offline static website and an LLM-ready Markdown library.
+Export [DeepWiki](https://deepwiki.com/) repositories as portable `.zip` archives, then build them into a self-contained offline website and an LLM-ready Markdown library.
 
-[![Install Userscript](https://img.shields.io/badge/Install%20Userscript-%2300485B.svg?style=for-the-badge&logo=tampermonkey&logoColor=white)](https://raw.githubusercontent.com/TownWildling/deepwiki-offline-downloader/main/extractor/deepwiki-extractor.user.js)
+[[https://img.shields.io/badge/Install%20Userscript-%2300485B.svg?style=for-the-badge&logo=tampermonkey&logoColor=white]](https://raw.githubusercontent.com/TownWildling/deepwiki-offline-downloader/main/extractor/deepwiki-extractor.user.js)
+[[https://img.shields.io/badge/Download%20Release-%23181717.svg?style=for-the-badge&logo=github&logoColor=white]](https://github.com/TownWildling/deepwiki-offline-downloader/releases/latest)
 
-Jump to [Quick start](#quick-start), [CLI usage](#cli-usage), [Output structure](#output-structure), or [Build and test from source](#build-and-test-from-source).
+Two tools share one archive format:
 
-## What it includes
+- **Extractor** — A browser userscript that exports a repository wiki from `deepwiki.com` into a `.zip` archive with its table of contents, Markdown articles, and diagram sources.
+- **`deepwiki-site`** — A single-binary CLI that builds offline HTML sites and LLM Markdown files from `.zip` archives, and serves them over local HTTP.
 
-This repository provides two tools that share one archive format:
-
-- **Extractor.** A browser userscript at [`extractor/deepwiki-extractor.user.js`](extractor/deepwiki-extractor.user.js) that exports a repository wiki from `deepwiki.com` into one `.zip` archive with the table of contents, Markdown articles, and diagram sources.
-- **`deepwiki-site`.** A self-contained Go CLI binary that builds offline HTML sites and LLM Markdown files from `.zip` archives, and serves them with a built-in local HTTP server.
-
-Generated sites self-host all fonts, scripts, styles, and images, so pages make zero external network requests.
+Generated sites embed all fonts, scripts, styles, and images locally, making zero external network requests.
 
 ## Quick start
 
-Follow these steps to archive a wiki and browse it offline:
+1. **Install the Extractor.** Add [Tampermonkey](https://www.tampermonkey.net/) or [Violentmonkey](https://violentmonkey.github.io/) to your browser, then click **Install Userscript** above.
+2. **Export a wiki.** Open `https://deepwiki.com/<owner>/<repo>` and click **Export ZIP** in the top bar (between **Edit Wiki** and **Share**).
+3. **Download and extract `deepwiki-site`.** Get the `.zip` package for your OS and CPU architecture from [GitHub Releases](https://github.com/TownWildling/deepwiki-offline-downloader/releases/latest) and extract it.
 
-1. Install a userscript manager such as [Tampermonkey](https://www.tampermonkey.net/) or [Violentmonkey](https://violentmonkey.github.io/), then click **Install Userscript** above to install the Extractor.
-2. Open a repository page at `https://deepwiki.com/<owner>/<repo>` and click **Export ZIP** in the top bar between **Edit Wiki** and **Share**.
-3. Move the downloaded `<owner>-<repo>-deepwiki.zip` file into the `archives/` directory.
-4. Download the `deepwiki-site` binary for your platform from [GitHub Releases](https://github.com/TownWildling/deepwiki-offline-downloader/releases), or [build it from source](#build-and-test-from-source).
-5. Build your library and open it in the browser:
+   Each release package contains:
+   ```text
+   deepwiki-site/
+   ├── deepwiki-site        # or deepwiki-site.exe on Windows
+   ├── archives/            # drop exported .zip files here
+   ├── dist/                # built offline library output
+   ├── README.md
+   └── LICENSE
+   ```
 
-```sh
-./deepwiki-site build --serve
-```
+4. **Add your archive.** Move `<owner>-<repo>-deepwiki.zip` into the `archives/` folder.
+5. **Build and open your library.** Open a terminal inside the extracted `deepwiki-site/` folder and run:
 
-The server opens `http://127.0.0.1:8000/` in your default browser and lists every wiki built into `dist/`.
+   ```sh
+   # Linux / macOS
+   ./deepwiki-site build --serve
+
+   # Windows (PowerShell / Command Prompt)
+   .\deepwiki-site.exe build --serve
+   ```
+
+   This builds every archive in `archives/` into `dist/` and opens `http://127.0.0.1:8000/` in your default browser.
+
+> **macOS note:** Release binaries are unsigned. If macOS blocks the binary on first run, clear the quarantine attribute with `xattr -d com.apple.quarantine ./deepwiki-site`.
 
 ## Extractor
 
-Install the userscript with the one-click button at the top of this page, or copy [`extractor/deepwiki-extractor.user.js`](extractor/deepwiki-extractor.user.js) into a new script in [Tampermonkey](https://www.tampermonkey.net/) or [Violentmonkey](https://violentmonkey.github.io/).
+On any `https://deepwiki.com/<owner>/<repo>` page, click **Export ZIP** in the top bar or run the userscript menu command. The browser downloads `<owner>-<repo>-deepwiki.zip` once every page completes.
 
-Visit `https://deepwiki.com/<owner>/<repo>` and click **Export ZIP** in the top bar between **Edit Wiki** and **Share**, or run the userscript menu command. The browser downloads `<owner>-<repo>-deepwiki.zip` when every page finishes.
+Export behavior:
 
-The Extractor follows three rules during export:
-
-- **Request delay.** Pauses for `3` seconds between fallback network requests when a page is missing from the initial payload.
-- **Rate-limit retries.** Retries HTTP `429` and `503` responses automatically. It waits the full `Retry-After` duration, even past 60 seconds, and displays a countdown on the button.
-- **Atomic export.** Stops without downloading a partial archive if any page fails after retries.
+- **Paced requests:** Waits 3 seconds between fallback fetches when a page is missing from the initial payload.
+- **Rate-limit handling:** Retries HTTP `429` and `503` responses automatically, honors the full `Retry-After` duration, and shows a countdown on the button.
+- **Atomic output:** Stops without saving a partial `.zip` if any page fails after retries.
 
 ## CLI usage
 
-Prebuilt binaries for Linux, macOS, and Windows on `amd64` and `arm64` attach to each `builder/v*` entry on [GitHub Releases](https://github.com/TownWildling/deepwiki-offline-downloader/releases). The binary needs no external runtime tools or web server. You only need `git` when you pass `--code` or `--full-code`.
+Prebuilt release packages for Linux, macOS, and Windows (`amd64` and `arm64`) are published on [GitHub Releases](https://github.com/TownWildling/deepwiki-offline-downloader/releases). No external runtime is required; `git` is only needed when you use `--code` or `--full-code`.
 
-### Build a wiki library
+Examples below use `./deepwiki-site`; on Windows, run `.\deepwiki-site.exe`.
 
-By default, `build` reads every `.zip` archive in `./archives` and writes each wiki to `./dist/<owner>/<repo>/`, along with a root catalog at `./dist/index.html` and `./dist/llms.txt`.
+### Build a library
+
+Without positional arguments, `build` reads all `.zip` archives in `./archives` and writes each wiki to `./dist/<owner>/<repo>/` with a searchable root catalog at `./dist/index.html` and `./dist/llms.txt`.
 
 ```sh
-# Build every archive in ./archives into ./dist
+# Build all archives in ./archives into ./dist
 ./deepwiki-site build
 
-# Build and open the library in your browser
+# Build and launch the local preview server
 ./deepwiki-site build --serve
 
-# Build one archive and add it to ./dist
+# Build a specific archive into ./dist
 ./deepwiki-site build ~/Downloads/sindresorhus-awesome-deepwiki.zip
 
-# Cache cited source files at the archived commit
+# Include cited source files at the archived commit (requires git)
 ./deepwiki-site build --code
 
-# Cache the full repository at the archived commit (overrides --code)
+# Include the full repository at the archived commit (overrides --code)
 ./deepwiki-site build --full-code
 
-# Build one archive at the root of ./dist for single-repo hosting
+# Build one archive at the output root for single-repo hosting
 ./deepwiki-site build ./archives/sindresorhus-awesome-deepwiki.zip --single --base-path /awesome -o ./dist
 ```
-
-#### `build` flags
 
 | Flag | Default | Description |
 | --- | --- | --- |
 | `-o`, `--output <dir>` | `./dist` | Output directory |
 | `--single` | `false` | Build one archive at the output root instead of `<out>/<owner>/<repo>/` |
-| `--code` | `false` | Cache cited source files with `git` sparse checkout |
+| `--code` | `false` | Cache cited source files via `git` sparse checkout |
 | `--full-code` | `false` | Cache the full repository at the archived commit |
-| `--refresh` | `false` | Update the local git cache even if it already exists |
+| `--refresh` | `false` | Re-fetch the local git cache even if it already exists |
 | `--base-path <path>` | `""` | URL prefix for subpath hosting |
-| `--cache-dir <dir>` | OS user cache | Override the local git cache path |
-| `--serve` | `false` | Start the local HTTP server after the build completes |
+| `--cache-dir <dir>` | OS user cache | Override the local git cache directory |
+| `--serve` | `false` | Start the local HTTP server after building |
 | `--host <addr>` | `127.0.0.1` | Bind host when `--serve` is set |
 | `--port <num>` | `8000` | Bind port when `--serve` is set |
-| `--no-open` | `false` | Do not open the default browser when `--serve` is set |
-| `-v`, `--verbose` | `false` | Show git progress and list individual missing cited files |
-| `-h`, `--help` | None | Show command help |
+| `--no-open` | `false` | Do not open the browser when `--serve` is set |
+| `-v`, `--verbose` | `false` | Show git progress, build timings, and missing cited files |
+| `-h`, `--help` | — | Show command help |
 
-### Preview locally
+### Serve an existing build
 
-Run `serve` to preview an existing build without rebuilding archives:
+Preview a built library without rebuilding archives:
 
 ```sh
-# Serve ./dist
+# Serve ./dist on 127.0.0.1:8000
 ./deepwiki-site serve
 
 # Serve a custom directory on port 8080
 ./deepwiki-site serve ./dist --port 8080
 ```
 
-#### `serve` flags
-
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--host <addr>` | `127.0.0.1` | Bind host address |
-| `--port <num>` | `8000` | Bind port, or the next free port if busy |
+| `--port <num>` | `8000` | Bind port (falls back to the next free port if busy) |
 | `--no-open` | `false` | Do not open the default browser |
-| `-h`, `--help` | None | Show command help |
+| `-h`, `--help` | — | Show command help |
 
 ### Clear the code cache
 
-Run `clear-cache` to delete cached repository clones created by `--code` or `--full-code`:
+Remove cached repository clones created by `--code` or `--full-code`:
 
 ```sh
-# Clear the default OS cache directory
 ./deepwiki-site clear-cache
-
-# Clear a custom cache directory
 ./deepwiki-site clear-cache --cache-dir ./my-cache
 ```
 
 ## Output structure
 
-In library mode, `./dist` contains a root catalog and one subdirectory per repository:
+In library mode, `./dist` contains a root catalog and one folder per repository:
 
-- **Library root.** `/index.html` for the filterable wiki catalog, `/llms.txt` for the index of all wikis, and `/assets/`.
-- **Per-wiki HTML site (`/<owner>/<repo>/`).** `/index.html`, `/wiki/<slug>/index.html`, `/code/index.html`, `/search-index.json`, and self-hosted `/assets/` with Geist fonts, Mermaid JS, CSS, and downloaded images.
-- **Per-wiki LLM layer (`/<owner>/<repo>/`).** `/llms.txt`, `/llms-full.txt`, `/md/<slug>.md`, and `/snippets/<path>/L<start>-L<end>.md`. When you pass `--code` or `--full-code`, the builder also writes `/code/<path>` and `/code-index.txt`.
+```text
+dist/
+├── index.html                  # Filterable library catalog
+├── llms.txt                    # Index of all wikis for LLMs
+├── assets/                     # Shared styles and self-hosted fonts
+└── <owner>/<repo>/
+    ├── index.html              # Wiki home page
+    ├── wiki/<slug>/index.html  # Rendered articles
+    ├── code/index.html         # Code browser (when --code or --full-code is set)
+    ├── search-index.json       # Client-side search index
+    ├── assets/                 # Self-hosted Geist fonts, Mermaid JS, CSS, images
+    ├── llms.txt                # Per-wiki LLM table of contents
+    ├── llms-full.txt           # Complete wiki in one Markdown file
+    ├── md/<slug>.md            # Individual Markdown articles
+    └── snippets/               # Extracted cited code snippets
+```
 
 ## Build and test from source
 
-Install the Go toolchain version listed in [`go.mod`](go.mod). Install Node.js if you want to run the userscript tests.
-
-### Compile `deepwiki-site`
+Requires the Go version listed in [`go.mod`](https://github.com/TownWildling/deepwiki-offline-downloader/blob/main/go.mod). Node.js is only needed to run the userscript tests.
 
 ```sh
 # Build for your current platform
 go build -o deepwiki-site ./cmd/deepwiki-site
 
-# Build release binaries for Linux, macOS, and Windows (amd64 and arm64) into ./bin/
+# Package all platform release .zip files and SHA256SUMS into ./bin/
 bash scripts/build-all.sh
-```
 
-The release script is at [`scripts/build-all.sh`](scripts/build-all.sh). The Extractor at [`extractor/deepwiki-extractor.user.js`](extractor/deepwiki-extractor.user.js) has no dependencies and needs no build step.
-
-### Run tests
-
-Run the Go and Node test suites after any code change:
-
-```sh
+# Run tests
 go vet ./...
 go test -count=1 -race ./...
 node --test extractor/extractor.test.mjs
 ```
 
-## Documentation
+The Extractor at [`extractor/deepwiki-extractor.user.js`](https://github.com/TownWildling/deepwiki-offline-downloader/blob/main/extractor/deepwiki-extractor.user.js) has no dependencies and requires no build step.
 
-Read the project specifications for archive internals and design details:
+## Further documentation
 
-- [Archive schema](docs/archive-schema.md) defines the v1 `.zip` archive contract shared by the Extractor and `deepwiki-site`.
-- [Architecture notes](docs/architecture.md) explains the builder pipeline, offline asset embedding, and server behavior.
+- [Archive schema](https://github.com/TownWildling/deepwiki-offline-downloader/blob/main/docs/archive-schema.md) — v1 `.zip` archive contract shared by the Extractor and `deepwiki-site`.
+- [Architecture](https://github.com/TownWildling/deepwiki-offline-downloader/blob/main/docs/architecture.md) — builder pipeline, embedded assets, and server design.
 
 ## License
 
-This project uses the [MIT License](LICENSE). Third-party assets embedded in `internal/site/assets/` keep their own licenses in [`internal/site/assets/licenses/`](internal/site/assets/licenses/).
+Licensed under the [MIT License](LICENSE). Embedded third-party assets (Geist fonts and Mermaid JS) retain their original licenses.
