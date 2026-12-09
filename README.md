@@ -86,6 +86,7 @@ By default, `build` reads every `.zip` archive in `./archives` and writes each w
 | `--host <addr>` | `127.0.0.1` | Bind host when `--serve` is set |
 | `--port <num>` | `8000` | Bind port when `--serve` is set |
 | `--no-open` | `false` | Do not open the default browser when `--serve` is set |
+| `-v`, `--verbose` | `false` | Show git progress and list individual missing cited files |
 | `-h`, `--help` | None | Show command help |
 
 ### Preview locally
@@ -108,6 +109,18 @@ Run `serve` to preview an existing build without rebuilding archives:
 | `--port <num>` | `8000` | Bind port, or the next free port if busy |
 | `--no-open` | `false` | Do not open the default browser |
 | `-h`, `--help` | None | Show command help |
+
+### Clear the code cache
+
+Run `clear-cache` to delete cached repository clones created by `--code` or `--full-code`:
+
+```sh
+# Clear the default OS cache directory
+./deepwiki-site clear-cache
+
+# Clear a custom cache directory
+./deepwiki-site clear-cache --cache-dir ./my-cache
+```
 
 ## Output structure
 

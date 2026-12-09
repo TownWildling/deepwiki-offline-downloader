@@ -290,3 +290,35 @@ func TestBuildFullCodeOverridesCode(t *testing.T) {
 		t.Errorf("expected full code-index.txt to include both cited and uncited files, got:\n%s", codeIdx)
 	}
 }
+
+func TestClearCacheCommand(t *testing.T) {
+	tmp := t.TempDir()
+	cacheDir := filepath.Join(tmp, "repos-cache")
+	if err := os.MkdirAll(filepath.Join(cacheDir, "acme_demo"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cacheDir, "acme_demo", "file.txt"), []byte("cached"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := run(context.Background(), []string{"clear-cache", "--cache-dir", cacheDir}, &out, &errBuf); err != nil {
+		t.Fatalf("clear-cache failed: %v\nstderr: %s", err, errBuf.String())
+	}
+	if _, err := os.Stat(cacheDir); !os.IsNotExist(err) {
+		t.Fatalf("expected cache dir %q to be removed", cacheDir)
+	}
+	if !strings.Contains(out.String(), "Cleared code cache") {
+		t.Fatalf("unexpected clear-cache output: %s", out.String())
+	}
+
+	// Running again on an already-empty cache succeeds cleanly.
+	out.Reset()
+	errBuf.Reset()
+	if err := run(context.Background(), []string{"clear-cache", "--cache-dir", cacheDir}, &out, &errBuf); err != nil {
+		t.Fatalf("second clear-cache failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "already empty") {
+		t.Fatalf("unexpected empty clear-cache output: %s", out.String())
+	}
+}

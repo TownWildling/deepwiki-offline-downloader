@@ -41,6 +41,8 @@ type Options struct {
 	Refresh    bool
 	CitedFiles []string
 	Warn       io.Writer
+	Progress   io.Writer
+	Verbose    bool
 }
 
 // Result describes the materialized repository cache.
@@ -100,7 +102,10 @@ func Ensure(ctx context.Context, opts Options) (*Result, error) {
 
 	if !opts.Refresh {
 		if meta, ok := readMetadata(cacheDir); ok && canReuseCache(meta, opts.Mode, opts.CommitHash, citedFiles, cacheDir) {
-			return buildResult(opts.Mode, opts.CommitHash, cacheDir, citedFiles, opts.Warn)
+			if opts.Progress != nil {
+				fmt.Fprintf(opts.Progress, "  Reusing cached %s code at %s\n", opts.Mode, shortHash(opts.CommitHash))
+			}
+			return buildResult(opts.Mode, opts.CommitHash, cacheDir, citedFiles, opts.Warn, opts.Verbose)
 		}
 	}
 
@@ -117,7 +122,7 @@ func Ensure(ctx context.Context, opts Options) (*Result, error) {
 		return nil, err
 	}
 
-	res, err := buildResult(opts.Mode, opts.CommitHash, cacheDir, citedFiles, opts.Warn)
+	res, err := buildResult(opts.Mode, opts.CommitHash, cacheDir, citedFiles, opts.Warn, opts.Verbose)
 	if err != nil {
 		_ = os.RemoveAll(cacheDir)
 		return nil, err
@@ -182,77 +187,109 @@ func canReuseCache(meta CacheMetadata, requestedMode Mode, commitHash string, ci
 }
 
 func cloneAndCheckout(ctx context.Context, gitBin string, opts Options, cacheDir string, citedFiles []string) error {
+	var gitOut io.Writer
+	if opts.Verbose {
+		gitOut = opts.Progress
+	}
+
+	if opts.Progress != nil {
+		fmt.Fprintf(opts.Progress, "  Cloning %s (%s mode)...\n", opts.GitHubURL, opts.Mode)
+	}
 	cloneArgs := []string{"clone"}
+	if opts.Verbose {
+		cloneArgs = append(cloneArgs, "--progress")
+	}
 	if opts.Mode == ModeCited {
 		cloneArgs = append(cloneArgs, "--filter=blob:none")
 	}
 	cloneArgs = append(cloneArgs, "--no-checkout", "--", opts.GitHubURL, cacheDir)
-	if err := runGit(ctx, gitBin, "", cloneArgs...); err != nil {
+	if err := runGit(ctx, gitBin, "", gitOut, cloneArgs...); err != nil {
 		return fmt.Errorf("git clone %s: %w", opts.GitHubURL, err)
 	}
 
 	if opts.Mode == ModeCited {
 		if len(citedFiles) == 0 {
 			// Verify commit exists without checking out any files.
-			if err := verifyCommit(ctx, gitBin, cacheDir, opts.CommitHash, true); err != nil {
+			if err := verifyCommit(ctx, gitBin, cacheDir, opts.CommitHash, true, gitOut); err != nil {
 				return err
 			}
 			return nil
 		}
+		if opts.Progress != nil {
+			fmt.Fprintf(opts.Progress, "  Configuring sparse checkout for %d cited file(s)...\n", len(citedFiles))
+		}
 		sparseArgs := append([]string{"sparse-checkout", "set", "--no-cone", "--"}, sparsePatterns(citedFiles)...)
-		if err := runGit(ctx, gitBin, cacheDir, sparseArgs...); err != nil {
+		if err := runGit(ctx, gitBin, cacheDir, gitOut, sparseArgs...); err != nil {
 			return fmt.Errorf("git sparse-checkout set: %w", err)
 		}
 	}
 
-	if err := checkoutCommit(ctx, gitBin, cacheDir, opts.CommitHash, opts.Mode == ModeCited); err != nil {
+	if opts.Progress != nil {
+		fmt.Fprintf(opts.Progress, "  Checking out commit %s...\n", shortHash(opts.CommitHash))
+	}
+	if err := checkoutCommit(ctx, gitBin, cacheDir, opts.CommitHash, opts.Mode == ModeCited, gitOut); err != nil {
 		return err
 	}
 	return nil
 }
 
-func verifyCommit(ctx context.Context, gitBin, cacheDir, commitHash string, blobless bool) error {
-	if err := runGit(ctx, gitBin, cacheDir, "rev-parse", "--verify", commitHash+"^{commit}"); err == nil {
+func verifyCommit(ctx context.Context, gitBin, cacheDir, commitHash string, blobless bool, gitOut io.Writer) error {
+	if err := runGit(ctx, gitBin, cacheDir, nil, "rev-parse", "--verify", commitHash+"^{commit}"); err == nil {
 		return nil
 	}
 	fetchArgs := []string{"fetch"}
+	if gitOut != nil {
+		fetchArgs = append(fetchArgs, "--progress")
+	}
 	if blobless {
 		fetchArgs = append(fetchArgs, "--filter=blob:none")
 	}
 	fetchArgs = append(fetchArgs, "origin", commitHash)
-	if err := runGit(ctx, gitBin, cacheDir, fetchArgs...); err != nil {
+	if err := runGit(ctx, gitBin, cacheDir, gitOut, fetchArgs...); err != nil {
 		return fmt.Errorf("commit %s not found: %w", commitHash, err)
 	}
 	return nil
 }
 
-func checkoutCommit(ctx context.Context, gitBin, cacheDir, commitHash string, blobless bool) error {
-	if err := runGit(ctx, gitBin, cacheDir, "checkout", "--detach", commitHash); err == nil {
+func checkoutCommit(ctx context.Context, gitBin, cacheDir, commitHash string, blobless bool, gitOut io.Writer) error {
+	checkoutArgs := []string{"checkout", "--detach"}
+	if gitOut != nil {
+		checkoutArgs = append(checkoutArgs, "--progress")
+	}
+	checkoutArgs = append(checkoutArgs, commitHash)
+	if err := runGit(ctx, gitBin, cacheDir, gitOut, checkoutArgs...); err == nil {
 		return nil
 	}
 	// Fallback: fetch the specific commit if it was not included in the initial clone refs.
 	fetchArgs := []string{"fetch"}
+	if gitOut != nil {
+		fetchArgs = append(fetchArgs, "--progress")
+	}
 	if blobless {
 		fetchArgs = append(fetchArgs, "--filter=blob:none")
 	}
 	fetchArgs = append(fetchArgs, "origin", commitHash)
-	if err := runGit(ctx, gitBin, cacheDir, fetchArgs...); err != nil {
+	if err := runGit(ctx, gitBin, cacheDir, gitOut, fetchArgs...); err != nil {
 		return fmt.Errorf("git checkout %s failed: %w", commitHash, err)
 	}
-	if err := runGit(ctx, gitBin, cacheDir, "checkout", "--detach", commitHash); err != nil {
+	if err := runGit(ctx, gitBin, cacheDir, gitOut, checkoutArgs...); err != nil {
 		return fmt.Errorf("git checkout %s failed: %w", commitHash, err)
 	}
 	return nil
 }
 
-func runGit(ctx context.Context, gitBin, dir string, args ...string) error {
+func runGit(ctx context.Context, gitBin, dir string, gitOut io.Writer, args ...string) error {
 	cmd := exec.CommandContext(ctx, gitBin, args...)
 	if dir != "" {
 		cmd.Dir = dir
 	}
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	if gitOut != nil {
+		cmd.Stderr = io.MultiWriter(&stderr, gitOut)
+	} else {
+		cmd.Stderr = &stderr
+	}
 	cmd.Stdout = io.Discard
 	if err := cmd.Run(); err != nil {
 		msg := strings.TrimSpace(stderr.String())
@@ -264,6 +301,13 @@ func runGit(ctx context.Context, gitBin, dir string, args ...string) error {
 	return nil
 }
 
+func shortHash(h string) string {
+	if len(h) > 10 {
+		return h[:10]
+	}
+	return h
+}
+
 func sparsePatterns(citedFiles []string) []string {
 	patterns := make([]string, len(citedFiles))
 	for i, f := range citedFiles {
@@ -272,7 +316,7 @@ func sparsePatterns(citedFiles []string) []string {
 	return patterns
 }
 
-func buildResult(mode Mode, commitHash, cacheDir string, citedFiles []string, warn io.Writer) (*Result, error) {
+func buildResult(mode Mode, commitHash, cacheDir string, citedFiles []string, warn io.Writer, verbose bool) (*Result, error) {
 	res := &Result{
 		Mode:       mode,
 		CommitHash: commitHash,
@@ -284,8 +328,8 @@ func buildResult(mode Mode, commitHash, cacheDir string, citedFiles []string, wa
 		info, err := os.Stat(filepath.Join(cacheDir, filepath.FromSlash(f)))
 		if err != nil || info.IsDir() {
 			res.MissingCited = append(res.MissingCited, f)
-			if warn != nil {
-				fmt.Fprintf(warn, "warning: cited file %q not found at commit %s\n", f, commitHash)
+			if verbose && warn != nil {
+				fmt.Fprintf(warn, "info: cited file %q not found at commit %s\n", f, commitHash)
 			}
 			continue
 		}

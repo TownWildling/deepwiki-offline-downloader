@@ -50,6 +50,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			case "serve":
 				printServeUsage(stdout)
 				return nil
+			case "clear-cache":
+				printClearCacheUsage(stdout)
+				return nil
 			}
 		}
 		printRootUsage(stdout)
@@ -61,6 +64,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return runBuild(ctx, args[1:], stdout, stderr)
 	case "serve":
 		return runServe(ctx, args[1:], stdout, stderr)
+	case "clear-cache":
+		return runClearCache(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown command %q\n\n", args[0])
 		printRootUsage(stderr)
@@ -77,6 +82,7 @@ Usage:
 Commands:
   build [archive...]   Build one or more archives into a static library (default "./archives")
   serve [directory]    Serve a built static site or library over local HTTP (default "./dist")
+  clear-cache          Remove cached repository clones created by --code / --full-code
   version              Print the version
   help [command]       Show help for a command
 
@@ -104,6 +110,7 @@ Flags:
   --host <addr>            Bind host when using --serve (default "127.0.0.1")
   --port <num>             Bind port when using --serve (default 8000)
   --no-open                Do not open the browser when using --serve
+  -v, --verbose            Show git progress and list individual missing cited files
   -h, --help               Show this help message
 `)
 }
@@ -121,6 +128,24 @@ Flags:
   --no-open          Do not open the site in the default browser
   -h, --help         Show this help message
 `)
+}
+
+func printClearCacheUsage(w io.Writer) {
+	fmt.Fprint(w, `Usage:
+  deepwiki-site clear-cache [flags]
+
+Flags:
+  --cache-dir <dir>  Override the local repository cache directory to remove
+  -h, --help         Show this help message
+`)
+}
+
+func defaultCacheRoot() (string, error) {
+	userCache, err := os.UserCacheDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve user cache dir: %w", err)
+	}
+	return filepath.Join(userCache, "deepwiki-site", "repos"), nil
 }
 
 func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) error {
@@ -146,6 +171,7 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 		host      string
 		port      int
 		noOpen    bool
+		verbose   bool
 	)
 	fs.StringVar(&outDir, "o", "./dist", "output directory")
 	fs.StringVar(&outDir, "output", "./dist", "output directory")
@@ -159,6 +185,8 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 	fs.StringVar(&host, "host", "127.0.0.1", "bind host")
 	fs.IntVar(&port, "port", 8000, "bind port")
 	fs.BoolVar(&noOpen, "no-open", false, "do not open browser")
+	fs.BoolVar(&verbose, "v", false, "show detailed progress")
+	fs.BoolVar(&verbose, "verbose", false, "show detailed progress")
 
 	reordered := reorderArgs(rawArgs, map[string]bool{
 		"-o":          true,
@@ -206,15 +234,15 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 	}
 
 	if cacheMode != codecache.ModeNone && strings.TrimSpace(cacheRoot) == "" {
-		userCache, err := os.UserCacheDir()
+		cacheRoot, err = defaultCacheRoot()
 		if err != nil {
-			return fmt.Errorf("resolve user cache dir: %w", err)
+			return err
 		}
-		cacheRoot = filepath.Join(userCache, "deepwiki-site", "repos")
 	}
 
 	cleanBase := cleanBasePath(basePath)
-	for _, archivePath := range archivePaths {
+	for idx, archivePath := range archivePaths {
+		fmt.Fprintf(stdout, "[%d/%d] Loading %s...\n", idx+1, len(archivePaths), archivePath)
 		archive, err := schema.LoadArchive(archivePath)
 		if err != nil {
 			return fmt.Errorf("load archive %s: %w", archivePath, err)
@@ -229,6 +257,8 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 			Refresh:    refresh,
 			CitedFiles: citedFiles,
 			Warn:       stderr,
+			Progress:   stdout,
+			Verbose:    verbose,
 		})
 		if err != nil {
 			return err
@@ -245,6 +275,7 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 			libraryURL = cleanBase + "/"
 		}
 
+		fmt.Fprintf(stdout, "  Generating site and Markdown layer for %s...\n", archive.Manifest.Title)
 		summary, err := model.Build(model.Options{
 			Archive: archive,
 			Cache:   cacheRes,
@@ -287,8 +318,13 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 		fmt.Fprintf(stdout, "  Articles: %d | Snippets: %d | Code cache: %s (%d files)\n",
 			summary.ArticleCount, summary.SnippetCount, cacheRes.Mode, summary.CachedFileCount)
 		if len(summary.MissingCitations) > 0 {
-			fmt.Fprintf(stderr, "warning: %d cited file(s) missing at commit %s\n",
-				len(summary.MissingCitations), shortCommit(archive.Manifest.CommitHash))
+			if verbose {
+				fmt.Fprintf(stderr, "warning: %d cited file(s) not found at commit %s\n",
+					len(summary.MissingCitations), shortCommit(archive.Manifest.CommitHash))
+			} else {
+				fmt.Fprintf(stderr, "warning: %d cited file(s) not found at commit %s (run with --verbose to list them)\n",
+					len(summary.MissingCitations), shortCommit(archive.Manifest.CommitHash))
+			}
 		}
 	}
 
@@ -368,6 +404,60 @@ func discoverArchives(inputs []string, usedDefaultDir bool) ([]string, error) {
 		return nil, errors.New("no DeepWiki archives found in the provided path(s)")
 	}
 	return found, nil
+}
+
+func runClearCache(rawArgs []string, stdout, stderr io.Writer) error {
+	for _, a := range rawArgs {
+		if a == "-h" || a == "--help" {
+			printClearCacheUsage(stdout)
+			return nil
+		}
+	}
+
+	fs := flag.NewFlagSet("clear-cache", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+
+	var cacheRoot string
+	fs.StringVar(&cacheRoot, "cache-dir", "", "override code cache root")
+
+	reordered := reorderArgs(rawArgs, map[string]bool{
+		"--cache-dir": true,
+		"-cache-dir":  true,
+	})
+	if err := fs.Parse(reordered); err != nil {
+		printClearCacheUsage(stderr)
+		return err
+	}
+	if len(fs.Args()) > 0 {
+		printClearCacheUsage(stderr)
+		return errors.New("clear-cache does not accept positional arguments")
+	}
+
+	var err error
+	if strings.TrimSpace(cacheRoot) == "" {
+		cacheRoot, err = defaultCacheRoot()
+		if err != nil {
+			return err
+		}
+	} else {
+		cacheRoot, err = schema.ExpandPath(cacheRoot)
+		if err != nil {
+			return fmt.Errorf("expand cache directory: %w", err)
+		}
+	}
+
+	if _, err := os.Stat(cacheRoot); errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(stdout, "Code cache is already empty (%s)\n", cacheRoot)
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("stat cache directory %q: %w", cacheRoot, err)
+	}
+
+	if err := os.RemoveAll(cacheRoot); err != nil {
+		return fmt.Errorf("remove cache directory %q: %w", cacheRoot, err)
+	}
+	fmt.Fprintf(stdout, "Cleared code cache: %s\n", cacheRoot)
+	return nil
 }
 
 func runServe(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) error {

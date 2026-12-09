@@ -93,7 +93,7 @@ func TestEnsureCitedSparseCheckoutAndMissingFileWarning(t *testing.T) {
 	})
 	cacheRoot := filepath.Join(t.TempDir(), "cache root (spaces)")
 
-	var warn bytes.Buffer
+	var warn, progress bytes.Buffer
 	res, err := Ensure(context.Background(), Options{
 		GitHubURL:  repoURL,
 		CommitHash: sha,
@@ -101,6 +101,8 @@ func TestEnsureCitedSparseCheckoutAndMissingFileWarning(t *testing.T) {
 		Mode:       ModeCited,
 		CitedFiles: []string{"lib/app.dart", "lib/missing.dart"},
 		Warn:       &warn,
+		Progress:   &progress,
+		Verbose:    true,
 	})
 	if err != nil {
 		t.Fatalf("Ensure(ModeCited) error: %v", err)
@@ -111,8 +113,11 @@ func TestEnsureCitedSparseCheckoutAndMissingFileWarning(t *testing.T) {
 	if !reflect.DeepEqual(res.MissingCited, []string{"lib/missing.dart"}) {
 		t.Fatalf("MissingCited = %v, want [lib/missing.dart]", res.MissingCited)
 	}
-	if !strings.Contains(warn.String(), "lib/missing.dart") {
-		t.Fatalf("expected warning mentioning lib/missing.dart, got %q", warn.String())
+	if !strings.Contains(warn.String(), "info: cited file \"lib/missing.dart\"") {
+		t.Fatalf("expected info message mentioning lib/missing.dart, got %q", warn.String())
+	}
+	if !strings.Contains(progress.String(), "Cloning ") {
+		t.Fatalf("expected cloning progress output, got %q", progress.String())
 	}
 	if !reflect.DeepEqual(res.AllFiles, []string{"lib/app.dart"}) {
 		t.Fatalf("sparse checkout AllFiles = %v, want [lib/app.dart]", res.AllFiles)
