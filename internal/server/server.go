@@ -10,11 +10,15 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
+
+	"deepwiki-site/internal/site"
 )
 
 const (
@@ -35,9 +39,19 @@ type Options struct {
 	OpenBrowser func(url string) error
 }
 
+const highlightEndpointSuffix = "/code-data/highlight"
+
 func NewHandler(dir string) http.Handler {
+	absRoot, _ := filepath.Abs(dir)
 	fs := http.FileServer(http.Dir(dir))
+	var highlightCache sync.Map // map[string][]byte
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cleanURLPath := path.Clean("/" + r.URL.Path)
+		if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+			(cleanURLPath == highlightEndpointSuffix || strings.HasSuffix(cleanURLPath, highlightEndpointSuffix)) {
+			serveOnDemandHighlight(w, r, absRoot, cleanURLPath, &highlightCache)
+			return
+		}
 		switch strings.ToLower(path.Ext(r.URL.Path)) {
 		case ".md":
 			w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
@@ -46,6 +60,74 @@ func NewHandler(dir string) http.Handler {
 		}
 		fs.ServeHTTP(w, r)
 	})
+}
+
+func serveOnDemandHighlight(w http.ResponseWriter, r *http.Request, absRoot, cleanURLPath string, cache *sync.Map) {
+	w.Header().Set("X-DeepWiki-Highlight", "1")
+	rawFile := strings.TrimSpace(r.URL.Query().Get("file"))
+	rawFile = strings.ReplaceAll(rawFile, "\\", "/")
+	if rawFile == "" || strings.HasPrefix(rawFile, "/") {
+		http.Error(w, "invalid file parameter", http.StatusBadRequest)
+		return
+	}
+	cleanedRel := path.Clean(rawFile)
+	if cleanedRel == "." || cleanedRel == ".." || strings.HasPrefix(cleanedRel, "../") {
+		http.Error(w, "invalid file parameter", http.StatusBadRequest)
+		return
+	}
+
+	prefix := strings.TrimSuffix(cleanURLPath, highlightEndpointSuffix)
+	prefix = strings.TrimPrefix(prefix, "/")
+	wikiRoot := absRoot
+	if prefix != "" {
+		wikiRoot = filepath.Join(absRoot, filepath.FromSlash(prefix))
+	}
+	codeRoot := filepath.Clean(filepath.Join(wikiRoot, "code"))
+	targetPath := filepath.Clean(filepath.Join(codeRoot, filepath.FromSlash(cleanedRel)))
+	if !isWithinDir(absRoot, codeRoot) || !isWithinDir(codeRoot, targetPath) {
+		http.Error(w, "invalid file path", http.StatusBadRequest)
+		return
+	}
+
+	info, err := os.Stat(targetPath)
+	if err != nil || info.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
+
+	cacheKey := fmt.Sprintf("%s|%d|%d", targetPath, info.Size(), info.ModTime().UnixNano())
+	if cached, ok := cache.Load(cacheKey); ok {
+		payload := cached.([]byte)
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(payload)
+		}
+		return
+	}
+
+	raw, err := os.ReadFile(targetPath)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	payload, err := site.HighlightCodeFile(cleanedRel, raw)
+	if err != nil {
+		http.Error(w, "failed to highlight file", http.StatusInternalServerError)
+		return
+	}
+	cache.Store(cacheKey, payload)
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(payload)
+	}
+}
+
+func isWithinDir(baseDir, target string) bool {
+	rel, err := filepath.Rel(baseDir, target)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func Serve(ctx context.Context, opts Options) error {

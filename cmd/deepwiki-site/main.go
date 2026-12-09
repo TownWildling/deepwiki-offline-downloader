@@ -320,6 +320,7 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 			Archive: archive,
 			Cache:   cacheRes,
 			OutDir:  targetDir,
+			Refresh: refresh,
 		})
 		if err != nil {
 			return fmt.Errorf("build model layer for %s: %w", archive.Manifest.Title, err)

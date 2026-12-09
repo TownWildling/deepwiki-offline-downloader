@@ -1,14 +1,17 @@
 package model
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 
 	"deepwiki-site/internal/citation"
 	"deepwiki-site/internal/codecache"
@@ -20,6 +23,7 @@ type Options struct {
 	Archive *schema.Archive
 	Cache   *codecache.Result
 	OutDir  string
+	Refresh bool
 }
 
 // Summary reports counts and missing citations produced by Build.
@@ -101,7 +105,7 @@ func Build(opts Options) (*Summary, error) {
 	}
 
 	if hasCache {
-		copied, err := copyCachedCodeAndIndex(outDir, opts.Cache, cacheMode)
+		copied, err := copyCachedCodeAndIndex(outDir, opts.Cache, cacheMode, opts.Refresh)
 		if err != nil {
 			return nil, err
 		}
@@ -338,48 +342,111 @@ func writeSnippets(
 	hasCache bool,
 	missingSet map[string]struct{},
 ) error {
-	// Cache split source lines per file so multi-snippet files are read once.
-	type cachedLines struct {
-		lines   []string
-		missing bool
+	if len(snippets) == 0 {
+		return nil
 	}
-	fileCache := make(map[string]cachedLines)
-	madeDirs := make(map[string]bool)
 
+	type snippetGroup struct {
+		path string
+		dir  string
+		keys []citation.SnippetKey
+	}
+	groupIdx := make(map[string]int)
+	groups := make([]snippetGroup, 0)
 	for _, s := range snippets {
-		var content string
-		if !hasCache {
-			content = renderSnippetWithoutCache(manifest, s)
-		} else {
-			entry, ok := fileCache[s.Path]
-			if !ok {
-				srcPath := filepath.Join(cache.CacheDir, filepath.FromSlash(s.Path))
-				data, err := os.ReadFile(srcPath)
-				if err != nil {
-					if errors.Is(err, os.ErrNotExist) {
-						entry = cachedLines{missing: true}
-					} else {
-						return fmt.Errorf("model: read cached file %q: %w", s.Path, err)
-					}
-				} else {
-					entry = cachedLines{lines: splitSourceLines(string(data))}
-				}
-				fileCache[s.Path] = entry
-			}
-			if entry.missing {
-				missingSet[s.Path] = struct{}{}
-				content = renderSnippetMissing(manifest, s)
-			} else {
-				content = renderSnippetFromLines(manifest, s, entry.lines)
-			}
+		idx, ok := groupIdx[s.Path]
+		if !ok {
+			idx = len(groups)
+			groupIdx[s.Path] = idx
+			groups = append(groups, snippetGroup{
+				path: s.Path,
+				dir:  filepath.Join(outDir, "snippets", filepath.FromSlash(s.Path)),
+			})
 		}
+		groups[idx].keys = append(groups[idx].keys, s)
+	}
 
-		outPath := filepath.Join(outDir, "snippets", filepath.FromSlash(s.Path), fmt.Sprintf("L%d-L%d.md", s.StartLine, s.EndLine))
-		if err := writeFileWithDirCache(outPath, []byte(content), madeDirs); err != nil {
-			return fmt.Errorf("model: write snippet %s L%d-L%d: %w", s.Path, s.StartLine, s.EndLine, err)
+	for _, g := range groups {
+		if err := os.MkdirAll(g.dir, 0o755); err != nil {
+			return fmt.Errorf("model: create snippet dir %q: %w", g.path, err)
 		}
 	}
-	return nil
+
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > len(groups) {
+		workers = len(groups)
+	}
+
+	jobs := make(chan snippetGroup, len(groups))
+	for _, g := range groups {
+		jobs <- g
+	}
+	close(jobs)
+
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		firstErr error
+	)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for g := range jobs {
+				var (
+					lines   []string
+					missing bool
+				)
+				if hasCache {
+					srcPath := filepath.Join(cache.CacheDir, filepath.FromSlash(g.path))
+					data, err := os.ReadFile(srcPath)
+					if err != nil {
+						if errors.Is(err, os.ErrNotExist) {
+							missing = true
+							mu.Lock()
+							missingSet[g.path] = struct{}{}
+							mu.Unlock()
+						} else {
+							mu.Lock()
+							if firstErr == nil {
+								firstErr = fmt.Errorf("model: read cached file %q: %w", g.path, err)
+							}
+							mu.Unlock()
+							return
+						}
+					} else {
+						lines = splitSourceLines(string(data))
+					}
+				}
+
+				for _, s := range g.keys {
+					var content string
+					switch {
+					case !hasCache:
+						content = renderSnippetWithoutCache(manifest, s)
+					case missing:
+						content = renderSnippetMissing(manifest, s)
+					default:
+						content = renderSnippetFromLines(manifest, s, lines)
+					}
+					outPath := filepath.Join(g.dir, fmt.Sprintf("L%d-L%d.md", s.StartLine, s.EndLine))
+					if err := os.WriteFile(outPath, []byte(content), 0o644); err != nil {
+						mu.Lock()
+						if firstErr == nil {
+							firstErr = fmt.Errorf("model: write snippet %s L%d-L%d: %w", s.Path, s.StartLine, s.EndLine, err)
+						}
+						mu.Unlock()
+						return
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return firstErr
 }
 
 func formatLineRange(start, end int) string {
@@ -479,7 +546,40 @@ func safeFence(content string) string {
 	return strings.Repeat("`", fenceLen)
 }
 
-func copyCachedCodeAndIndex(outDir string, cache *codecache.Result, mode codecache.Mode) (int, error) {
+const codeCacheMarkerName = ".dw-code-cache.json"
+
+type codeCacheMarker struct {
+	CommitHash string `json:"commit_hash"`
+	Mode       string `json:"mode"`
+	FileCount  int    `json:"file_count"`
+}
+
+var copyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 64*1024)
+		return &buf
+	},
+}
+
+func codeCacheMarkerMatches(outDir, commitHash string, mode codecache.Mode, fileCount int) bool {
+	if commitHash == "" {
+		return false
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "code-index.txt")); err != nil {
+		return false
+	}
+	raw, err := os.ReadFile(filepath.Join(outDir, "code", codeCacheMarkerName))
+	if err != nil {
+		return false
+	}
+	var m codeCacheMarker
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return false
+	}
+	return m.CommitHash == commitHash && m.Mode == string(mode) && m.FileCount == fileCount
+}
+
+func copyCachedCodeAndIndex(outDir string, cache *codecache.Result, mode codecache.Mode, refresh bool) (int, error) {
 	var files []string
 	switch mode {
 	case codecache.ModeCited:
@@ -501,8 +601,18 @@ func copyCachedCodeAndIndex(outDir string, cache *codecache.Result, mode codecac
 		sort.Strings(files)
 	}
 
-	madeDirs := make(map[string]bool)
-	copied := make([]string, 0, len(files))
+	if !refresh && codeCacheMarkerMatches(outDir, cache.CommitHash, mode, len(files)) {
+		return len(files), nil
+	}
+	_ = os.Remove(filepath.Join(outDir, "code", codeCacheMarkerName))
+
+	type copyJob struct {
+		cleaned string
+		src     string
+		dst     string
+	}
+	jobs := make([]copyJob, 0, len(files))
+	dirs := make(map[string]struct{})
 	for _, rel := range files {
 		cleaned, err := cleanRelPath(rel)
 		if err != nil {
@@ -510,25 +620,87 @@ func copyCachedCodeAndIndex(outDir string, cache *codecache.Result, mode codecac
 		}
 		src := filepath.Join(cache.CacheDir, filepath.FromSlash(cleaned))
 		dst := filepath.Join(outDir, "code", filepath.FromSlash(cleaned))
-		if err := copyFileWithDirCache(src, dst, madeDirs); err != nil {
-			return 0, fmt.Errorf("model: copy cached file %q: %w", cleaned, err)
+		jobs = append(jobs, copyJob{cleaned: cleaned, src: src, dst: dst})
+		dirs[filepath.Dir(dst)] = struct{}{}
+	}
+
+	if err := os.MkdirAll(filepath.Join(outDir, "code"), 0o755); err != nil {
+		return 0, fmt.Errorf("model: create code dir: %w", err)
+	}
+	for d := range dirs {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return 0, fmt.Errorf("model: create code subdir %q: %w", d, err)
 		}
-		copied = append(copied, cleaned)
+	}
+
+	if len(jobs) > 0 {
+		workers := runtime.GOMAXPROCS(0)
+		if workers < 1 {
+			workers = 1
+		}
+		if workers > len(jobs) {
+			workers = len(jobs)
+		}
+
+		jobCh := make(chan copyJob, len(jobs))
+		for _, j := range jobs {
+			jobCh <- j
+		}
+		close(jobCh)
+
+		var (
+			wg       sync.WaitGroup
+			errMu    sync.Mutex
+			firstErr error
+		)
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				bufPtr := copyBufPool.Get().(*[]byte)
+				defer copyBufPool.Put(bufPtr)
+				buf := *bufPtr
+				for job := range jobCh {
+					if err := copyFileBuffered(job.src, job.dst, buf); err != nil {
+						errMu.Lock()
+						if firstErr == nil {
+							firstErr = fmt.Errorf("model: copy cached file %q: %w", job.cleaned, err)
+						}
+						errMu.Unlock()
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		if firstErr != nil {
+			return 0, firstErr
+		}
 	}
 
 	var idx strings.Builder
-	for _, rel := range copied {
-		if mode == codecache.ModeFull && cache.CitedFiles[rel] {
-			fmt.Fprintf(&idx, "code/%s [cited]\n", rel)
+	for _, job := range jobs {
+		if mode == codecache.ModeFull && cache.CitedFiles[job.cleaned] {
+			fmt.Fprintf(&idx, "code/%s [cited]\n", job.cleaned)
 		} else {
-			fmt.Fprintf(&idx, "code/%s\n", rel)
+			fmt.Fprintf(&idx, "code/%s\n", job.cleaned)
 		}
 	}
 	if err := writeFileAtomic(filepath.Join(outDir, "code-index.txt"), []byte(idx.String())); err != nil {
 		return 0, fmt.Errorf("model: write code-index.txt: %w", err)
 	}
 
-	return len(copied), nil
+	if cache.CommitHash != "" {
+		if markerBytes, err := json.Marshal(codeCacheMarker{
+			CommitHash: cache.CommitHash,
+			Mode:       string(mode),
+			FileCount:  len(jobs),
+		}); err == nil {
+			_ = os.WriteFile(filepath.Join(outDir, "code", codeCacheMarkerName), markerBytes, 0o644)
+		}
+	}
+
+	return len(jobs), nil
 }
 
 func copyAssets(outDir string, assets map[string][]byte) error {
@@ -554,43 +726,22 @@ func copyAssets(outDir string, assets map[string][]byte) error {
 	return nil
 }
 
-func ensureDirCached(dir string, madeDirs map[string]bool) error {
-	if madeDirs[dir] {
-		return nil
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	madeDirs[dir] = true
-	return nil
-}
-
-func copyFileWithDirCache(src, dst string, madeDirs map[string]bool) error {
+func copyFileBuffered(src, dst string, buf []byte) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
 
-	if err := ensureDirCached(filepath.Dir(dst), madeDirs); err != nil {
-		return err
-	}
 	out, err := os.Create(dst)
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
+	if _, err := io.CopyBuffer(out, in, buf); err != nil {
 		_ = out.Close()
 		return err
 	}
 	return out.Close()
-}
-
-func writeFileWithDirCache(dst string, data []byte, madeDirs map[string]bool) error {
-	if err := ensureDirCached(filepath.Dir(dst), madeDirs); err != nil {
-		return err
-	}
-	return os.WriteFile(dst, data, 0o644)
 }
 
 func writeFileAtomic(dst string, data []byte) error {

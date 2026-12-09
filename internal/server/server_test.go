@@ -3,10 +3,12 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -312,5 +314,77 @@ func TestServeNoOpenSkipsBrowserHook(t *testing.T) {
 	cancel()
 	if err := <-errCh; err != nil {
 		t.Fatalf("Serve returned error: %v", err)
+	}
+}
+
+func TestOnDemandHighlightEndpoint(t *testing.T) {
+	dir := t.TempDir()
+	writeFixtureFile(t, dir, "code/lib/main.go", "package main\nfunc main() {}\n")
+	writeFixtureFile(t, dir, "acme/demo/code/src/app.ts", "export const x: number = 1;\n")
+	writeFixtureFile(t, dir, "secret.txt", "do not leak\n")
+	binPath := filepath.Join(dir, "code", "data.bin")
+	if err := os.WriteFile(binPath, []byte{0x00, 0x01, 0x02}, 0o644); err != nil {
+		t.Fatalf("write binary fixture: %v", err)
+	}
+
+	h := NewHandler(dir)
+
+	// 1. Single-wiki highlight
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/code-data/highlight?file=lib/main.go", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("single-wiki highlight status = %d, want 200", rec.Code)
+	}
+	var payload struct {
+		Path     string   `json:"path"`
+		Language string   `json:"language"`
+		Lines    []string `json:"lines"`
+		Binary   bool     `json:"binary"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("unmarshal highlight response: %v", err)
+	}
+	if payload.Path != "lib/main.go" || payload.Language != "Go" || payload.Binary || len(payload.Lines) < 2 {
+		t.Fatalf("unexpected highlight payload: %+v", payload)
+	}
+
+	// 2. Multi-wiki subpath highlight
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/acme/demo/code-data/highlight?file=src/app.ts", nil))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("multi-wiki highlight status = %d, want 200", rec2.Code)
+	}
+	if !strings.Contains(rec2.Body.String(), `"TypeScript"`) {
+		t.Fatalf("expected TypeScript language in response, got %s", rec2.Body.String())
+	}
+
+	// 3. Binary file detection
+	recBin := httptest.NewRecorder()
+	h.ServeHTTP(recBin, httptest.NewRequest(http.MethodGet, "/code-data/highlight?file=data.bin", nil))
+	if recBin.Code != http.StatusOK || !strings.Contains(recBin.Body.String(), `"binary":true`) {
+		t.Fatalf("expected binary:true response, got status=%d body=%s", recBin.Code, recBin.Body.String())
+	}
+
+	// 4. Path traversal rejected
+	for _, bad := range []string{
+		"/code-data/highlight?file=../secret.txt",
+		"/code-data/highlight?file=/etc/passwd",
+		"/code-data/highlight",
+	} {
+		recBad := httptest.NewRecorder()
+		h.ServeHTTP(recBad, httptest.NewRequest(http.MethodGet, bad, nil))
+		if recBad.Code != http.StatusBadRequest {
+			t.Errorf("GET %s status = %d, want 400", bad, recBad.Code)
+		}
+	}
+
+	// 5. Missing file returns 404 with endpoint marker header
+	recMiss := httptest.NewRecorder()
+	h.ServeHTTP(recMiss, httptest.NewRequest(http.MethodGet, "/code-data/highlight?file=nope.go", nil))
+	if recMiss.Code != http.StatusNotFound {
+		t.Fatalf("missing file status = %d, want 404", recMiss.Code)
+	}
+	if recMiss.Header().Get("X-DeepWiki-Highlight") != "1" {
+		t.Fatalf("missing X-DeepWiki-Highlight header on 404 response")
 	}
 }

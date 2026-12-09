@@ -2,6 +2,7 @@ package site
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"html"
 	"path"
@@ -127,6 +128,35 @@ func cachedMatchLexer(filePath string) chroma.Lexer {
 	}
 	lexerMatchCache.Store(key, lexer)
 	return lexer
+}
+
+// LanguageForPath returns the display language name for a file path using the
+// cached extension/basename lexer lookup, without reading file contents.
+func LanguageForPath(filePath string) string {
+	lexer := cachedMatchLexer(filePath)
+	if lexer != nil {
+		if cfg := lexer.Config(); cfg != nil && cfg.Name != "" {
+			return cfg.Name
+		}
+	}
+	return "Plain Text"
+}
+
+// HighlightCodeFile highlights raw source bytes into a JSON-encoded codeFileJSON payload.
+func HighlightCodeFile(relPath string, raw []byte) ([]byte, error) {
+	isBin := isBinaryContent(raw)
+	payload := codeFileJSON{
+		Path:   relPath,
+		Binary: isBin,
+	}
+	if isBin {
+		payload.Language = "Binary"
+	} else {
+		langName, lines := highlightFileLines(relPath, string(raw))
+		payload.Language = langName
+		payload.Lines = lines
+	}
+	return json.Marshal(payload)
 }
 
 // highlightFileLines highlights a source file into per-line HTML fragments using Chroma classes.

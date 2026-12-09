@@ -319,6 +319,7 @@
   // --- Code data loader ---
   var codeIndexCache = null;
   var codeFileCache = {};
+  var highlightEndpointAvailable = true;
 
   function loadCodeIndex() {
     if (codeIndexCache) return Promise.resolve(codeIndexCache);
@@ -332,6 +333,40 @@
 
   function encodePathSegments(relPath) {
     return String(relPath || '').split('/').map(encodeURIComponent).join('/');
+  }
+
+  function loadRawCodeFile(entry) {
+    return fetch(basePath + '/code/' + encodePathSegments(entry.path))
+      .then(function (r) {
+        if (!r.ok) return null;
+        return r.arrayBuffer();
+      })
+      .then(function (buf) {
+        if (!buf) return null;
+        var bytes = new Uint8Array(buf);
+        var limit = Math.min(bytes.length, 8192);
+        var isBin = false;
+        for (var j = 0; j < limit; j++) {
+          if (bytes[j] === 0) {
+            isBin = true;
+            break;
+          }
+        }
+        var fileData;
+        if (isBin) {
+          fileData = { path: entry.path, language: 'Binary', lines: [], binary: true };
+        } else {
+          var text = new TextDecoder('utf-8').decode(bytes);
+          var rawLines = text.replace(/\r\n/g, '\n').split('\n');
+          var escaped = new Array(rawLines.length);
+          for (var k = 0; k < rawLines.length; k++) {
+            escaped[k] = escapeHTML(rawLines[k]);
+          }
+          fileData = { path: entry.path, language: entry.language || 'Plain Text', lines: escaped, binary: false };
+        }
+        codeFileCache[entry.path] = fileData;
+        return fileData;
+      });
   }
 
   function loadCodeFile(relPath) {
@@ -356,37 +391,25 @@
             return fileData;
           });
       }
-      return fetch(basePath + '/code/' + encodePathSegments(entry.path))
-        .then(function (r) {
-          if (!r.ok) return null;
-          return r.arrayBuffer();
-        })
-        .then(function (buf) {
-          if (!buf) return null;
-          var bytes = new Uint8Array(buf);
-          var limit = Math.min(bytes.length, 8192);
-          var isBin = false;
-          for (var j = 0; j < limit; j++) {
-            if (bytes[j] === 0) {
-              isBin = true;
-              break;
+      if (highlightEndpointAvailable) {
+        return fetch(basePath + '/code-data/highlight?file=' + encodeURIComponent(entry.path))
+          .then(function (r) {
+            if (r.ok) {
+              return r.json().then(function (fileData) {
+                codeFileCache[relPath] = fileData;
+                return fileData;
+              });
             }
-          }
-          var fileData;
-          if (isBin) {
-            fileData = { path: entry.path, language: 'Binary', lines: [], binary: true };
-          } else {
-            var text = new TextDecoder('utf-8').decode(bytes);
-            var rawLines = text.replace(/\r\n/g, '\n').split('\n');
-            var escaped = new Array(rawLines.length);
-            for (var k = 0; k < rawLines.length; k++) {
-              escaped[k] = escapeHTML(rawLines[k]);
+            if (r.status === 404 && !r.headers.get('X-DeepWiki-Highlight')) {
+              highlightEndpointAvailable = false;
             }
-            fileData = { path: entry.path, language: entry.language || 'Plain Text', lines: escaped, binary: false };
-          }
-          codeFileCache[relPath] = fileData;
-          return fileData;
-        });
+            return loadRawCodeFile(entry);
+          })
+          .catch(function () {
+            return loadRawCodeFile(entry);
+          });
+      }
+      return loadRawCodeFile(entry);
     });
   }
 

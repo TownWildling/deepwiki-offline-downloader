@@ -426,3 +426,39 @@ func TestBuildStripsRelevantSourceFilesFromLLMOutput(t *testing.T) {
 		t.Errorf("llms-full.txt should strip Relevant source files block:\n%s", full)
 	}
 }
+
+func TestBuildSkipsCodeCopyWhenCommitMarkerMatches(t *testing.T) {
+	archive := sampleArchive()
+	cacheDir := t.TempDir()
+	mustWrite(t, filepath.Join(cacheDir, "lib", "app.dart"), "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n")
+	mustWrite(t, filepath.Join(cacheDir, "lib", "constants.dart"), "a\nb\nc\n")
+	cache := &codecache.Result{
+		Mode:       codecache.ModeFull,
+		CommitHash: archive.Manifest.CommitHash,
+		CacheDir:   cacheDir,
+		CitedFiles: map[string]bool{"lib/app.dart": true, "lib/constants.dart": true},
+		AllFiles:   []string{"lib/app.dart", "lib/constants.dart"},
+	}
+	outDir := t.TempDir()
+	if _, err := Build(Options{Archive: archive, Cache: cache, OutDir: outDir}); err != nil {
+		t.Fatalf("initial Build failed: %v", err)
+	}
+
+	// Mutate destination file to prove second Build with matching commit+mode skips recopy.
+	dstApp := filepath.Join(outDir, "code", "lib", "app.dart")
+	mustWrite(t, dstApp, "sentinel")
+	if _, err := Build(Options{Archive: archive, Cache: cache, OutDir: outDir}); err != nil {
+		t.Fatalf("incremental Build failed: %v", err)
+	}
+	if got := mustRead(t, dstApp); got != "sentinel" {
+		t.Fatalf("expected incremental Build to skip recopying code/, got %q", got)
+	}
+
+	// Refresh=true must force recopy.
+	if _, err := Build(Options{Archive: archive, Cache: cache, OutDir: outDir, Refresh: true}); err != nil {
+		t.Fatalf("refresh Build failed: %v", err)
+	}
+	if got := mustRead(t, dstApp); !strings.Contains(got, "line1") {
+		t.Fatalf("expected Refresh=true to recopy code/, got %q", got)
+	}
+}

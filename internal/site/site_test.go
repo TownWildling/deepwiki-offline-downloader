@@ -288,15 +288,27 @@ func TestBuildWithCachedCode(t *testing.T) {
 			extraSummary = &codeIdx.Files[i]
 		}
 	}
-	if mainSummary == nil || !mainSummary.Cited || mainSummary.DataFile == "" {
-		t.Fatalf("expected lib/main.go to be present, cited, and pre-highlighted in code-data/index.json")
+	if mainSummary == nil || !mainSummary.Cited || mainSummary.DataFile != "" || mainSummary.Language != "Go" {
+		t.Fatalf("expected lib/main.go to be present, cited, language=Go, and defer highlighting in code-data/index.json, got %+v", mainSummary)
 	}
 	if extraSummary == nil || extraSummary.Cited || extraSummary.DataFile != "" {
 		t.Fatalf("expected uncited extra.txt to omit pre-highlighted DataFile in code-data/index.json, got %+v", extraSummary)
 	}
+	if _, err := os.Stat(filepath.Join(outDir, "code-data", "files")); !os.IsNotExist(err) {
+		t.Errorf("expected build not to emit pre-highlighted code-data/files directory")
+	}
+	// Verify on-demand HighlightCodeFile produces Go tokens for lib/main.go
+	rawMain, err := os.ReadFile(filepath.Join(cache.CacheDir, "lib", "main.go"))
+	if err != nil {
+		t.Fatalf("read cached lib/main.go: %v", err)
+	}
+	payloadBytes, err := HighlightCodeFile("lib/main.go", rawMain)
+	if err != nil {
+		t.Fatalf("HighlightCodeFile failed: %v", err)
+	}
 	var mainFile codeFileJSON
-	if err := json.Unmarshal([]byte(readFileString(t, filepath.Join(outDir, "code-data", filepath.FromSlash(mainSummary.DataFile)))), &mainFile); err != nil {
-		t.Fatalf("unmarshal code file json: %v", err)
+	if err := json.Unmarshal(payloadBytes, &mainFile); err != nil {
+		t.Fatalf("unmarshal highlighted payload: %v", err)
 	}
 	if mainFile.Language != "Go" || len(mainFile.Lines) < 5 {
 		t.Errorf("unexpected highlighted file payload: lang=%q lines=%d", mainFile.Language, len(mainFile.Lines))

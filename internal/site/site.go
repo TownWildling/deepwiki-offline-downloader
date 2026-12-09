@@ -2,8 +2,6 @@ package site
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,9 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"runtime"
 	"strings"
-	"sync"
 	"unicode"
 
 	"deepwiki-site/internal/citation"
@@ -472,10 +468,8 @@ func writeCodeData(outDir string, manifest schema.Manifest, cache *codecache.Res
 		idx.Mode = string(cache.Mode)
 		idx.MissingCited = cache.MissingCited
 
-		filesDir := filepath.Join(codeDataDir, "files")
-		if err := os.MkdirAll(filesDir, 0o755); err != nil {
-			return nil, err
-		}
+		// Remove stale pre-highlighted JSON blobs from older builds.
+		_ = os.RemoveAll(filepath.Join(codeDataDir, "files"))
 
 		citedMap := make(map[string]bool, len(citedFiles))
 		for _, f := range citedFiles {
@@ -487,101 +481,15 @@ func writeCodeData(outDir string, manifest schema.Manifest, cache *codecache.Res
 			}
 		}
 
-		// Pre-highlight cited files in parallel; uncited files in full-code mode
-		// are served on demand from /code/<path> without inflating code-data/.
-		type highlightJob struct {
-			idx int
-			rel string
-		}
-		summaries := make([]codeFileSummary, len(cache.AllFiles))
-		var jobs []highlightJob
-		for i, rel := range cache.AllFiles {
-			if citedMap[rel] {
-				jobs = append(jobs, highlightJob{idx: i, rel: rel})
-			} else {
-				summaries[i] = codeFileSummary{
-					Path:  rel,
-					Cited: false,
-				}
-			}
-		}
-
-		if len(jobs) > 0 {
-			workers := runtime.GOMAXPROCS(0)
-			if workers < 1 {
-				workers = 1
-			}
-			if workers > len(jobs) {
-				workers = len(jobs)
-			}
-
-			jobCh := make(chan highlightJob, len(jobs))
-			for _, j := range jobs {
-				jobCh <- j
-			}
-			close(jobCh)
-
-			var (
-				wg       sync.WaitGroup
-				errMu    sync.Mutex
-				firstErr error
-			)
-			for w := 0; w < workers; w++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					for job := range jobCh {
-						absPath := filepath.Join(cache.CacheDir, filepath.FromSlash(job.rel))
-						raw, err := os.ReadFile(absPath)
-						if err != nil {
-							continue
-						}
-						dataFileName := hashPath(job.rel) + ".json"
-						dataFileRel := "files/" + dataFileName
-
-						isBin := isBinaryContent(raw)
-						filePayload := codeFileJSON{
-							Path:   job.rel,
-							Binary: isBin,
-						}
-						if isBin {
-							filePayload.Language = "Binary"
-						} else {
-							langName, lines := highlightFileLines(job.rel, string(raw))
-							filePayload.Language = langName
-							filePayload.Lines = lines
-						}
-
-						if err := writeJSONFile(filepath.Join(filesDir, dataFileName), filePayload); err != nil {
-							errMu.Lock()
-							if firstErr == nil {
-								firstErr = err
-							}
-							errMu.Unlock()
-							return
-						}
-
-						summaries[job.idx] = codeFileSummary{
-							Path:     job.rel,
-							DataFile: dataFileRel,
-							Language: filePayload.Language,
-							Lines:    len(filePayload.Lines),
-							Cited:    true,
-							Binary:   isBin,
-						}
-					}
-				}()
-			}
-			wg.Wait()
-			if firstErr != nil {
-				return nil, firstErr
-			}
-		}
-
-		for _, s := range summaries {
-			if s.Path != "" {
-				idx.Files = append(idx.Files, s)
-			}
+		// Defer syntax highlighting to on-demand serving (/code-data/highlight)
+		// with raw /code/<path> fallback for pure static hosts.
+		idx.Files = make([]codeFileSummary, 0, len(cache.AllFiles))
+		for _, rel := range cache.AllFiles {
+			idx.Files = append(idx.Files, codeFileSummary{
+				Path:     rel,
+				Language: LanguageForPath(rel),
+				Cited:    citedMap[rel],
+			})
 		}
 	}
 
@@ -589,11 +497,6 @@ func writeCodeData(outDir string, manifest schema.Manifest, cache *codecache.Res
 		return nil, err
 	}
 	return idx.Files, nil
-}
-
-func hashPath(p string) string {
-	sum := sha256.Sum256([]byte(p))
-	return hex.EncodeToString(sum[:8])
 }
 
 func isBinaryContent(data []byte) bool {
