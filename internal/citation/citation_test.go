@@ -144,3 +144,62 @@ func TestCollectCitedFilesAndSnippets(t *testing.T) {
 		t.Fatalf("CollectSnippets = %v, want %v", gotSnippets, wantSnippets)
 	}
 }
+
+func TestBareLineCitationsWithSourcesContext(t *testing.T) {
+	md := "## Gates\n\n" +
+		"| Gate | Line |\n" +
+		"| --- | --- |\n" +
+		"| No Draft PRs | [15]() |\n" +
+		"| Peer Review | [17-18]() |\n\n" +
+		"Sources: [pull_request_template.md:1-104]()\n\n" +
+		"## Multi-Source\n\n" +
+		"Ambiguous [10]() should not resolve.\n\n" +
+		"Sources: [a.go:1-5](), [b.go:1-5]()\n"
+
+	got := ParseMarkdown(md)
+	want := []Citation{
+		{
+			Raw:       "[15]()",
+			Label:     "15",
+			Path:      "pull_request_template.md",
+			StartLine: 15,
+			EndLine:   15,
+			Kind:      KindRange,
+		},
+		{
+			Raw:       "[17-18]()",
+			Label:     "17-18",
+			Path:      "pull_request_template.md",
+			StartLine: 17,
+			EndLine:   18,
+			Kind:      KindRange,
+		},
+		{
+			Raw:       "[pull_request_template.md:1-104]()",
+			Label:     "pull_request_template.md:1-104",
+			Path:      "pull_request_template.md",
+			StartLine: 1,
+			EndLine:   104,
+			Kind:      KindRange,
+		},
+		{
+			Raw:       "[a.go:1-5]()",
+			Label:     "a.go:1-5",
+			Path:      "a.go",
+			StartLine: 1,
+			EndLine:   5,
+			Kind:      KindRange,
+		},
+		{
+			Raw:       "[b.go:1-5]()",
+			Label:     "b.go:1-5",
+			Path:      "b.go",
+			StartLine: 1,
+			EndLine:   5,
+			Kind:      KindRange,
+		},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ParseMarkdown bare line context mismatch:\ngot:  %+v\nwant: %+v", got, want)
+	}
+}
