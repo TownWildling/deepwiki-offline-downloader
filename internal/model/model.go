@@ -569,58 +569,110 @@ func writeSnippets(
 
 func formatLineRange(start, end int) string {
 	if start == end {
-		return fmt.Sprintf("L%d", start)
+		return "L" + strconv.Itoa(start)
 	}
-	return fmt.Sprintf("L%d-L%d", start, end)
+	return "L" + strconv.Itoa(start) + "-L" + strconv.Itoa(end)
 }
 
 func renderSnippetFromLines(manifest schema.Manifest, s citation.SnippetKey, lines []string) string {
 	extracted := sliceLines(lines, s.StartLine, s.EndLine)
 	lang := langFromPath(s.Path)
 	fence := safeFence(extracted)
+	startStr := strconv.Itoa(s.StartLine)
+	endStr := strconv.Itoa(s.EndLine)
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "# %s (%s)\n\n", s.Path, formatLineRange(s.StartLine, s.EndLine))
-	fmt.Fprintf(&b, "- File: `%s`\n", s.Path)
-	fmt.Fprintf(&b, "- Lines: %d-%d\n", s.StartLine, s.EndLine)
-	fmt.Fprintf(&b, "- Commit: `%s`\n\n", manifest.CommitHash)
-	fmt.Fprintf(&b, "%s%s\n", fence, lang)
+	b.Grow(len(extracted) + len(s.Path)*2 + len(manifest.CommitHash) + 96)
+	b.WriteString("# ")
+	b.WriteString(s.Path)
+	b.WriteString(" (")
+	b.WriteString(formatLineRange(s.StartLine, s.EndLine))
+	b.WriteString(")\n\n- File: `")
+	b.WriteString(s.Path)
+	b.WriteString("`\n- Lines: ")
+	b.WriteString(startStr)
+	b.WriteByte('-')
+	b.WriteString(endStr)
+	b.WriteString("\n- Commit: `")
+	b.WriteString(manifest.CommitHash)
+	b.WriteString("`\n\n")
+	b.WriteString(fence)
+	b.WriteString(lang)
+	b.WriteByte('\n')
 	if extracted != "" {
 		b.WriteString(extracted)
 		if !strings.HasSuffix(extracted, "\n") {
 			b.WriteByte('\n')
 		}
 	}
-	fmt.Fprintf(&b, "%s\n", fence)
+	b.WriteString(fence)
+	b.WriteByte('\n')
 	return b.String()
 }
 
 func renderSnippetMissing(manifest schema.Manifest, s citation.SnippetKey) string {
+	startStr := strconv.Itoa(s.StartLine)
+	endStr := strconv.Itoa(s.EndLine)
 	var b strings.Builder
-	fmt.Fprintf(&b, "# %s (%s)\n\n", s.Path, formatLineRange(s.StartLine, s.EndLine))
-	fmt.Fprintf(&b, "- File: `%s`\n", s.Path)
-	fmt.Fprintf(&b, "- Lines: %d-%d\n", s.StartLine, s.EndLine)
-	fmt.Fprintf(&b, "- Commit: `%s`\n\n", manifest.CommitHash)
-	fmt.Fprintf(&b, "The cited file `%s` was not found at commit `%s`.\n", s.Path, manifest.CommitHash)
+	b.Grow(len(s.Path)*3 + len(manifest.CommitHash)*2 + 128)
+	b.WriteString("# ")
+	b.WriteString(s.Path)
+	b.WriteString(" (")
+	b.WriteString(formatLineRange(s.StartLine, s.EndLine))
+	b.WriteString(")\n\n- File: `")
+	b.WriteString(s.Path)
+	b.WriteString("`\n- Lines: ")
+	b.WriteString(startStr)
+	b.WriteByte('-')
+	b.WriteString(endStr)
+	b.WriteString("\n- Commit: `")
+	b.WriteString(manifest.CommitHash)
+	b.WriteString("`\n\nThe cited file `")
+	b.WriteString(s.Path)
+	b.WriteString("` was not found at commit `")
+	b.WriteString(manifest.CommitHash)
+	b.WriteString("`.\n")
 	return b.String()
 }
 
 func renderSnippetWithoutCache(manifest schema.Manifest, s citation.SnippetKey) string {
+	startStr := strconv.Itoa(s.StartLine)
+	endStr := strconv.Itoa(s.EndLine)
 	var b strings.Builder
-	fmt.Fprintf(&b, "# %s (%s)\n\n", s.Path, formatLineRange(s.StartLine, s.EndLine))
-	fmt.Fprintf(&b, "- File: `%s`\n", s.Path)
-	fmt.Fprintf(&b, "- Lines: %d-%d\n", s.StartLine, s.EndLine)
-	fmt.Fprintf(&b, "- Commit: `%s`\n\n", manifest.CommitHash)
-	b.WriteString("Local code cache is absent for this build. Fetch these lines with the GitHub CLI:\n\n")
-	b.WriteString("```bash\n")
-	fmt.Fprintf(&b, "gh api repos/%s/%s/contents/%s?ref=%s --jq .content | base64 -d | sed -n '%d,%dp'\n",
-		manifest.Owner, manifest.Repo, s.Path, manifest.CommitHash, s.StartLine, s.EndLine)
-	b.WriteString("```\n")
+	b.Grow(len(s.Path)*3 + len(manifest.CommitHash)*2 + 256)
+	b.WriteString("# ")
+	b.WriteString(s.Path)
+	b.WriteString(" (")
+	b.WriteString(formatLineRange(s.StartLine, s.EndLine))
+	b.WriteString(")\n\n- File: `")
+	b.WriteString(s.Path)
+	b.WriteString("`\n- Lines: ")
+	b.WriteString(startStr)
+	b.WriteByte('-')
+	b.WriteString(endStr)
+	b.WriteString("\n- Commit: `")
+	b.WriteString(manifest.CommitHash)
+	b.WriteString("`\n\nLocal code cache is absent for this build. Fetch these lines with the GitHub CLI:\n\n```bash\ngh api repos/")
+	b.WriteString(manifest.Owner)
+	b.WriteByte('/')
+	b.WriteString(manifest.Repo)
+	b.WriteString("/contents/")
+	b.WriteString(s.Path)
+	b.WriteString("?ref=")
+	b.WriteString(manifest.CommitHash)
+	b.WriteString(" --jq .content | base64 -d | sed -n '")
+	b.WriteString(startStr)
+	b.WriteByte(',')
+	b.WriteString(endStr)
+	b.WriteString("p'\n```\n")
 	return b.String()
 }
 
 func splitSourceLines(source string) []string {
-	normalized := strings.ReplaceAll(source, "\r\n", "\n")
+	normalized := source
+	if strings.IndexByte(normalized, '\r') != -1 {
+		normalized = strings.ReplaceAll(normalized, "\r\n", "\n")
+	}
 	normalized = strings.TrimSuffix(normalized, "\n")
 	if normalized == "" {
 		return nil
@@ -872,11 +924,14 @@ func copyCachedCodeAndIndex(outDir string, cache *codecache.Result, mode codecac
 	}
 
 	var idx strings.Builder
+	idx.Grow(len(jobs) * 64)
 	for _, job := range jobs {
+		idx.WriteString("code/")
+		idx.WriteString(job.cleaned)
 		if mode == codecache.ModeFull && cache.CitedFiles[job.cleaned] {
-			fmt.Fprintf(&idx, "code/%s [cited]\n", job.cleaned)
+			idx.WriteString(" [cited]\n")
 		} else {
-			fmt.Fprintf(&idx, "code/%s\n", job.cleaned)
+			idx.WriteByte('\n')
 		}
 	}
 	if err := writeFileAtomic(filepath.Join(outDir, "code-index.txt"), []byte(idx.String())); err != nil {
@@ -930,9 +985,21 @@ func copyFileBuffered(src, dst string, buf []byte) error {
 	if err != nil {
 		return err
 	}
-	if _, err := io.CopyBuffer(out, in, buf); err != nil {
-		_ = out.Close()
-		return err
+	for {
+		n, rerr := in.Read(buf)
+		if n > 0 {
+			if _, werr := out.Write(buf[:n]); werr != nil {
+				_ = out.Close()
+				return werr
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			_ = out.Close()
+			return rerr
+		}
 	}
 	return out.Close()
 }

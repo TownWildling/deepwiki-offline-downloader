@@ -130,6 +130,9 @@ type lexerCandidate struct {
 
 type globCandidate struct {
 	pattern string
+	prefix  string
+	suffix  string
+	simple  bool // true when pattern == prefix + "*" + suffix with no other wildcards
 	lexer   chroma.Lexer
 	prio    float32
 }
@@ -172,7 +175,14 @@ func initLexerIndex() {
 				}
 				return
 			}
-			*globs = append(*globs, globCandidate{pattern: lower, lexer: l, prio: prio})
+			cand := globCandidate{pattern: lower, lexer: l, prio: prio}
+			if !strings.ContainsAny(lower, "?[\\/") && strings.Count(lower, "*") == 1 {
+				star := strings.IndexByte(lower, '*')
+				cand.prefix = lower[:star]
+				cand.suffix = lower[star+1:]
+				cand.simple = true
+			}
+			*globs = append(*globs, cand)
 		}
 		for _, rawLexer := range lexers.GlobalLexerRegistry.Lexers {
 			cfg := rawLexer.Config()
@@ -232,7 +242,15 @@ func matchGlobCandidates(base string, globs []globCandidate) chroma.Lexer {
 		if g.prio <= bestPrio {
 			continue
 		}
-		if ok, _ := path.Match(g.pattern, base); ok {
+		var matched bool
+		if g.simple {
+			matched = len(base) >= len(g.prefix)+len(g.suffix) &&
+				strings.HasPrefix(base, g.prefix) &&
+				strings.HasSuffix(base, g.suffix)
+		} else {
+			matched, _ = path.Match(g.pattern, base)
+		}
+		if matched {
 			best = g.lexer
 			bestPrio = g.prio
 		}

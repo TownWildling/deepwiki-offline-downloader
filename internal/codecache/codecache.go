@@ -9,14 +9,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net/url"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 
 	"deepwiki-site/internal/schema"
 )
@@ -61,6 +62,7 @@ type CacheMetadata struct {
 	Mode       Mode     `json:"mode"`
 	Complete   bool     `json:"complete"`
 	CitedFiles []string `json:"cited_files"`
+	AllFiles   []string `json:"all_files,omitempty"`
 }
 
 var lookPath = exec.LookPath
@@ -105,7 +107,18 @@ func Ensure(ctx context.Context, opts Options) (*Result, error) {
 			if opts.Progress != nil {
 				fmt.Fprintf(opts.Progress, "  Reusing cached %s code at %s\n", opts.Mode, shortHash(opts.CommitHash))
 			}
-			return buildResult(opts.Mode, opts.CommitHash, cacheDir, citedFiles, opts.Warn, opts.Verbose)
+			if len(meta.AllFiles) > 0 {
+				return buildResultFromFiles(opts.Mode, opts.CommitHash, cacheDir, citedFiles, meta.AllFiles, opts.Warn, opts.Verbose), nil
+			}
+			res, err := buildResult(opts.Mode, opts.CommitHash, cacheDir, citedFiles, opts.Warn, opts.Verbose)
+			if err != nil {
+				return nil, err
+			}
+			if len(res.AllFiles) > 0 {
+				meta.AllFiles = res.AllFiles
+				_ = writeMetadata(cacheDir, meta)
+			}
+			return res, nil
 		}
 	}
 
@@ -139,6 +152,7 @@ func Ensure(ctx context.Context, opts Options) (*Result, error) {
 		Mode:       opts.Mode,
 		Complete:   true,
 		CitedFiles: presentCited,
+		AllFiles:   res.AllFiles,
 	}
 	if err := writeMetadata(cacheDir, meta); err != nil {
 		_ = os.RemoveAll(cacheDir)
@@ -354,59 +368,139 @@ func sparsePatterns(citedFiles []string) []string {
 }
 
 func buildResult(mode Mode, commitHash, cacheDir string, citedFiles []string, warn io.Writer, verbose bool) (*Result, error) {
-	res := &Result{
-		Mode:       mode,
-		CommitHash: commitHash,
-		CacheDir:   cacheDir,
-		CitedFiles: make(map[string]bool),
-	}
-
-	for _, f := range citedFiles {
-		info, err := os.Stat(filepath.Join(cacheDir, filepath.FromSlash(f)))
-		if err != nil || info.IsDir() {
-			res.MissingCited = append(res.MissingCited, f)
-			if verbose && warn != nil {
-				fmt.Fprintf(warn, "info: cited file %q not found at commit %s\n", f, commitHash)
-			}
-			continue
-		}
-		res.CitedFiles[f] = true
-	}
-
 	allFiles, err := collectWorktreeFiles(cacheDir)
 	if err != nil {
 		return nil, err
 	}
-	res.AllFiles = allFiles
-	return res, nil
+	return buildResultFromFiles(mode, commitHash, cacheDir, citedFiles, allFiles, warn, verbose), nil
+}
+
+func buildResultFromFiles(mode Mode, commitHash, cacheDir string, citedFiles, allFiles []string, warn io.Writer, verbose bool) *Result {
+	res := &Result{
+		Mode:       mode,
+		CommitHash: commitHash,
+		CacheDir:   cacheDir,
+		CitedFiles: make(map[string]bool, len(citedFiles)),
+		AllFiles:   allFiles,
+	}
+
+	if len(citedFiles) > 0 {
+		allSet := make(map[string]struct{}, len(allFiles))
+		for _, f := range allFiles {
+			allSet[f] = struct{}{}
+		}
+		for _, f := range citedFiles {
+			if _, ok := allSet[f]; !ok {
+				res.MissingCited = append(res.MissingCited, f)
+				if verbose && warn != nil {
+					fmt.Fprintf(warn, "info: cited file %q not found at commit %s\n", f, commitHash)
+				}
+				continue
+			}
+			res.CitedFiles[f] = true
+		}
+	}
+	return res
 }
 
 func collectWorktreeFiles(cacheDir string) ([]string, error) {
-	var files []string
-	err := filepath.WalkDir(cacheDir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		name := d.Name()
-		if d.IsDir() {
-			if name == ".git" {
-				return filepath.SkipDir
+	type dirTask struct {
+		abs string
+		rel string
+	}
+
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
+	}
+
+	var (
+		mu       sync.Mutex
+		cond     = sync.NewCond(&mu)
+		queue    = []dirTask{{abs: cacheDir, rel: ""}}
+		active   int
+		firstErr error
+		files    []string
+	)
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var localFiles []string
+			var subDirs []dirTask
+			for {
+				mu.Lock()
+				for len(queue) == 0 && active > 0 && firstErr == nil {
+					cond.Wait()
+				}
+				if firstErr != nil || (len(queue) == 0 && active == 0) {
+					mu.Unlock()
+					break
+				}
+				task := queue[len(queue)-1]
+				queue = queue[:len(queue)-1]
+				active++
+				mu.Unlock()
+
+				entries, err := os.ReadDir(task.abs)
+				if err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = fmt.Errorf("walk cache dir: %w", err)
+					}
+					active--
+					cond.Broadcast()
+					mu.Unlock()
+					break
+				}
+
+				subDirs = subDirs[:0]
+				for _, d := range entries {
+					name := d.Name()
+					if d.IsDir() {
+						if name == ".git" {
+							continue
+						}
+						nextRel := name
+						if task.rel != "" {
+							nextRel = task.rel + "/" + name
+						}
+						subDirs = append(subDirs, dirTask{
+							abs: filepath.Join(task.abs, name),
+							rel: nextRel,
+						})
+						continue
+					}
+					if task.rel == "" && name == metadataFilename {
+						continue
+					}
+					if task.rel == "" {
+						localFiles = append(localFiles, name)
+					} else {
+						localFiles = append(localFiles, task.rel+"/"+name)
+					}
+				}
+
+				mu.Lock()
+				if len(subDirs) > 0 {
+					queue = append(queue, subDirs...)
+				}
+				active--
+				cond.Broadcast()
+				mu.Unlock()
 			}
-			return nil
-		}
-		rel, err := filepath.Rel(cacheDir, p)
-		if err != nil {
-			return err
-		}
-		rel = filepath.ToSlash(rel)
-		if rel == metadataFilename {
-			return nil
-		}
-		files = append(files, rel)
-		return nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("walk cache dir: %w", err)
+			if len(localFiles) > 0 {
+				mu.Lock()
+				files = append(files, localFiles...)
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
 	}
 	sort.Strings(files)
 	return files, nil

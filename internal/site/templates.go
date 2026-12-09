@@ -130,23 +130,46 @@ func writeTOCListHTML(b *strings.Builder, items []tocItem, activeSlug string) {
 	b.WriteString("\n</ul>")
 }
 
+func writeHTMLEscaped(b *strings.Builder, s string) {
+	if !strings.ContainsAny(s, "&<>\"'") {
+		b.WriteString(s)
+		return
+	}
+	b.WriteString(html.EscapeString(s))
+}
+
+const upperHex = "0123456789ABCDEF"
+
+func writeQueryEscaped(b *strings.Builder, s string) {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' {
+			b.WriteByte(c)
+		} else if c == ' ' {
+			b.WriteByte('+')
+		} else {
+			b.WriteByte('%')
+			b.WriteByte(upperHex[c>>4])
+			b.WriteByte(upperHex[c&15])
+		}
+	}
+}
+
 func renderCachedFilesSidebarHTML(codeURL string, files []codeFileSummary) template.HTML {
 	var b strings.Builder
-	b.Grow(len(files) * 180)
+	b.Grow(len(files) * 280)
 	escCodeURL := html.EscapeString(codeURL)
 	for _, f := range files {
-		escPath := html.EscapeString(f.Path)
-		qPath := url.QueryEscape(f.Path)
 		b.WriteString("\n          <li class=\"dw-file-item\" data-file-path=\"")
-		b.WriteString(escPath)
+		writeHTMLEscaped(&b, f.Path)
 		b.WriteString("\">\n            <a class=\"dw-file-link\" href=\"")
 		b.WriteString(escCodeURL)
 		b.WriteString("?file=")
-		b.WriteString(qPath)
+		writeQueryEscaped(&b, f.Path)
 		b.WriteString("\" data-code-file=\"")
-		b.WriteString(escPath)
+		writeHTMLEscaped(&b, f.Path)
 		b.WriteString("\">\n              <span class=\"dw-file-path\">")
-		b.WriteString(escPath)
+		writeHTMLEscaped(&b, f.Path)
 		b.WriteString("</span>")
 		if f.Cited {
 			b.WriteString("<span class=\"dw-cited-badge\">Cited</span>")
