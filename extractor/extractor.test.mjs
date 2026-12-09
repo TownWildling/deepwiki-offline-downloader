@@ -99,7 +99,10 @@ test('buildTocTree constructs nested tree in order and honors sidebar slugs', ()
     { id: '4.3', title: 'Sync Engine' },
     { id: '4.3.1', title: 'Conflict Resolution' },
   ];
-  const sidebarSlugs = { '1.2': '1.2-custom-startup-slug' };
+  const sidebarSlugs = {
+    '1.2': '1.2-custom-startup-slug',
+    '4.3': '4.3-sync-engine:-workers-(rust)',
+  };
   const { toc } = extractor.buildTocTree(pages, sidebarSlugs);
 
   assert.equal(toc.length, 2);
@@ -110,6 +113,8 @@ test('buildTocTree constructs nested tree in order and honors sidebar slugs', ()
   assert.equal(toc[0].children[1].slug, '1.2-custom-startup-slug');
   assert.equal(toc[1].id, '4');
   assert.equal(toc[1].children[0].id, '4.3');
+  assert.equal(toc[1].children[0].slug, '4.3-sync-engine-workers-rust');
+  assert.equal(toc[1].children[0].file, 'articles/4.3-sync-engine-workers-rust.md');
   assert.equal(toc[1].children[0].children[0].id, '4.3.1');
   assert.equal(toc[1].children[0].children[0].slug, '4.3.1-conflict-resolution');
 });
@@ -229,19 +234,12 @@ test('extractArchive builds valid ZIP readable by Python zipfile with schema v1 
   const md1 = [
     '# Overview',
     '',
-    '!' + '[arch](https://cdn.example.com/arch.png)',
-    '<img src="https://cdn.example.com/arch.png" alt="dup" />',
-    '',
     '```mermaid',
     'graph LR',
     '  A --> B',
     '```',
     '',
     'Code ref: [lib/app.dart:10-25]() and [handler](lib/app.dart#L10-L25).',
-    '',
-    '```md',
-    '!' + '[ignored](https://cdn.example.com/ignored.png)',
-    '```',
   ].join('\n');
 
   const md2 = '# Details — UTF-8 ✅\n\nFetched sequentially.\n';
@@ -265,7 +263,6 @@ test('extractArchive builds valid ZIP readable by Python zipfile with schema v1 
   // Note: $18 is intentionally omitted from initial HTML to test sequential fallback.
   const initialHtml = wrapNextFHtml([makeTChunk('17', md1) + '\n' + initialWikiRow]);
   const page2Html = wrapNextFHtml([makeTChunk('18', md2) + '\n' + initialWikiRow]);
-  const fakePngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
 
   const fetchedUrls = [];
   const progressLines = [];
@@ -285,25 +282,16 @@ test('extractArchive builds valid ZIP readable by Python zipfile with schema v1 
       if (url === 'https://deepwiki.com/sindresorhus/awesome/1.1-details') {
         return mockResponse({ status: 200, body: page2Html });
       }
-      if (url === 'https://cdn.example.com/arch.png') {
-        return mockResponse({
-          status: 200,
-          headers: { 'Content-Type': 'image/png' },
-          body: fakePngBytes,
-        });
-      }
       return mockResponse({ status: 404 });
     },
   });
 
   assert.equal(result.zipFilename, 'sindresorhus-awesome-deepwiki.zip');
-  // Only 2 fetches: missing page 1.1 + deduplicated arch.png (ignored.png skipped).
+  // Only 1 fetch: missing page 1.1.
   assert.deepEqual(fetchedUrls, [
     'https://deepwiki.com/sindresorhus/awesome/1.1-details',
-    'https://cdn.example.com/arch.png',
   ]);
-  // 3s delay between request 1 and request 2.
-  assert.equal(totalSleptMs, 3000);
+  assert.equal(totalSleptMs, 0);
   assert.ok(progressLines.some((l) => l.includes('Extracting sindresorhus/awesome: 1/2 pages')));
 
   // Verify ZIP structure and contents using Python zipfile.
@@ -322,14 +310,12 @@ with zipfile.ZipFile(sys.argv[1], 'r') as zf:
     art1 = zf.read('articles/1-overview.md').decode('utf-8')
     art2 = zf.read('articles/1.1-details.md').decode('utf-8')
     diag1 = zf.read('diagrams/1-overview-1.mmd').decode('utf-8')
-    img = list(zf.read('assets/arch.png'))
     print(json.dumps({
         'names': names,
         'manifest': manifest,
         'art1': art1,
         'art2': art2,
         'diag1': diag1,
-        'img': img,
     }))
 `;
     const stdout = execFileSync('python3', ['-c', pyScript, zipPath], { encoding: 'utf8' });
@@ -338,7 +324,6 @@ with zipfile.ZipFile(sys.argv[1], 'r') as zf:
     assert.deepEqual(inspected.names, [
       'articles/1-overview.md',
       'articles/1.1-details.md',
-      'assets/arch.png',
       'diagrams/1-overview-1.mmd',
       'manifest.json',
     ]);
@@ -349,24 +334,62 @@ with zipfile.ZipFile(sys.argv[1], 'r') as zf:
     assert.equal(inspected.manifest.extracted_at, '2026-12-08T18:00:00Z');
     assert.equal(inspected.manifest.toc.length, 1);
     assert.equal(inspected.manifest.toc[0].children.length, 1);
-    assert.equal(inspected.manifest.assets.length, 1);
-    assert.equal(inspected.manifest.assets[0].path, 'assets/arch.png');
-    assert.equal(inspected.manifest.assets[0].mime_type, 'image/png');
+    assert.deepEqual(inspected.manifest.assets, []);
     assert.equal(inspected.manifest.diagrams.length, 1);
     assert.equal(inspected.manifest.diagrams[0].file, 'diagrams/1-overview-1.mmd');
 
-    assert.ok(inspected.art1.includes('!' + '[arch](../assets/arch.png)'));
-    assert.ok(inspected.art1.includes('<img src="../assets/arch.png" alt="dup" />'));
     assert.ok(inspected.art1.includes('[lib/app.dart:10-25]()'));
     assert.ok(inspected.art1.includes('[handler](lib/app.dart#L10-L25)'));
     assert.ok(inspected.art1.includes('```mermaid\ngraph LR\n  A --> B\n```'));
-    assert.ok(inspected.art1.includes('!' + '[ignored](https://cdn.example.com/ignored.png)'));
     assert.equal(inspected.art2, md2);
     assert.equal(inspected.diag1, 'graph LR\n  A --> B\n');
-    assert.deepEqual(inspected.img, Array.from(fakePngBytes));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('extractArchive refetches active repo HTML when DOM holds stale SPA repo payload', async () => {
+  const staleWikiRow = `14:${JSON.stringify({
+    wiki: {
+      metadata: {
+        repo_full_name: 'oldowner/oldrepo',
+        commit_hash: '1111111',
+      },
+      pages: [{ page_plan: { id: '1', title: 'Old' }, content: '$17' }],
+    },
+  })}\n`;
+  const freshWikiRow = `14:${JSON.stringify({
+    wiki: {
+      metadata: {
+        repo_full_name: 'sindresorhus/awesome',
+        commit_hash: 'c4919d35',
+      },
+      pages: [{ page_plan: { id: '1', title: 'Awesome Overview' }, content: '$17' }],
+    },
+  })}\n`;
+
+  const staleHtml = wrapNextFHtml([makeTChunk('17', '# Old\n') + '\n' + staleWikiRow]);
+  const freshHtml = wrapNextFHtml([makeTChunk('17', '# Awesome\n') + '\n' + freshWikiRow]);
+  const fetchedUrls = [];
+
+  const result = await extractor.extractArchive({
+    html: staleHtml,
+    repoUrl: 'https://deepwiki.com/sindresorhus/awesome',
+    delaySeconds: 0,
+    fetchFn: async (url) => {
+      fetchedUrls.push(url);
+      if (url === 'https://deepwiki.com/sindresorhus/awesome') {
+        return mockResponse({ status: 200, body: freshHtml });
+      }
+      return mockResponse({ status: 404 });
+    },
+  });
+
+  assert.deepEqual(fetchedUrls, ['https://deepwiki.com/sindresorhus/awesome']);
+  assert.equal(result.zipFilename, 'sindresorhus-awesome-deepwiki.zip');
+  assert.equal(result.manifest.owner, 'sindresorhus');
+  assert.equal(result.manifest.repo, 'awesome');
+  assert.equal(result.manifest.commit_hash, 'c4919d35');
 });
 
 test('extractArchive parses host-prefixed repo_full_name (github.com/owner/repo)', async () => {

@@ -3,7 +3,7 @@
 // @namespace    https://deepwiki.com/
 // @version      0.1.1
 // @license      MIT
-// @description  Export complete DeepWiki repositories (TOC, Markdown, images, diagrams) as a portable schema v1 ZIP archive.
+// @description  Export complete DeepWiki repositories (TOC, Markdown, diagrams) as a portable schema v1 ZIP archive.
 // @match        https://deepwiki.com/*/*
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -16,6 +16,8 @@
 
   const DEFAULT_DELAY_SECONDS = 3;
   const STORAGE_KEY_DELAY = 'dw_extractor_delay_seconds';
+  const EXPORT_BUTTON_ID = 'dw-export-zip-btn';
+  const LOCATION_EVENT = 'dw-extractor-location-change';
 
   const DIAGRAM_EXTENSIONS = {
     mermaid: 'mmd',
@@ -23,16 +25,6 @@
     dot: 'dot',
     graphviz: 'dot',
     d2: 'd2',
-  };
-
-  const MIME_EXTENSIONS = {
-    'image/png': 'png',
-    'image/jpeg': 'jpg',
-    'image/jpg': 'jpg',
-    'image/gif': 'gif',
-    'image/webp': 'webp',
-    'image/svg+xml': 'svg',
-    'image/avif': 'avif',
   };
 
   const textEncoder = new TextEncoder();
@@ -64,7 +56,8 @@
    * @param {string} stream
    * @returns {{ textChunks: Map<string, string>, jsonRows: Array<{ id: string, value: any }> }}
    */
-  function parseRscStream(stream) {    const bytes = textEncoder.encode(stream);
+  function parseRscStream(stream) {
+    const bytes = textEncoder.encode(stream);
     const len = bytes.length;
     const textChunks = new Map();
     const jsonRows = [];
@@ -226,6 +219,19 @@
   }
 
   /**
+   * Sanitize a slug so it is safe as a cross-platform filename (no colons, parens, etc.).
+   * @param {string} raw
+   * @returns {string}
+   */
+  function sanitizeSlug(raw) {
+    const cleaned = String(raw || '')
+      .replace(/[^a-zA-Z0-9._-]+/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^[-.]+|[-.]+$/g, '');
+    return cleaned || 'page';
+  }
+
+  /**
    * Build a nested TOC tree in exact source order, honoring observed sidebar slugs.
    * @param {Array<{ id: string, title: string, slug?: string|null }>} pages
    * @param {Record<string, string>} [sidebarSlugs]
@@ -233,12 +239,22 @@
   function buildTocTree(pages, sidebarSlugs = {}) {
     const toc = [];
     const flat = [];
+    const sourceSlugs = [];
     const byId = new Map();
+    const usedSlugs = new Set();
 
     for (const page of pages) {
       const id = String(page.id || '').trim();
       const title = String(page.title || '').trim();
-      const slug = (sidebarSlugs && sidebarSlugs[id]) || page.slug || makeSlug(id, title);
+      const rawSlug = (sidebarSlugs && sidebarSlugs[id]) || page.slug || makeSlug(id, title);
+      const baseSlug = sanitizeSlug(rawSlug);
+      let slug = baseSlug;
+      let n = 2;
+      while (usedSlugs.has(slug)) {
+        slug = `${baseSlug}-${n}`;
+        n++;
+      }
+      usedSlugs.add(slug);
       const node = {
         id,
         title,
@@ -247,6 +263,7 @@
         children: [],
       };
       flat.push(node);
+      sourceSlugs.push(rawSlug);
       if (id) byId.set(id, node);
 
       let parent = null;
@@ -279,7 +296,7 @@
     };
     pruneEmptyChildren(toc);
 
-    return { toc, flat };
+    return { toc, flat, sourceSlugs };
   }
 
   /**
@@ -339,111 +356,6 @@
     }
 
     return { diagrams, files };
-  }
-
-  /**
-   * Collect image URLs outside fenced code blocks.
-   * Supports Markdown images [url] and HTML <img src="url">.
-   * @param {string} markdown
-   * @returns {string[]}
-   */
-  function collectImageUrls(markdown) {
-    const urls = [];
-    const seen = new Set();
-    const lines = String(markdown || '').split(/\r?\n/);
-    let inFence = false;
-    let fenceChar = '';
-    let fenceLen = 0;
-
-    const addUrl = (u) => {
-      const trimmed = String(u || '').trim();
-      if (!trimmed || !/^https?:\/\//i.test(trimmed)) return;
-      if (!seen.has(trimmed)) {
-        seen.add(trimmed);
-        urls.push(trimmed);
-      }
-    };
-
-    for (const line of lines) {
-      if (!inFence) {
-        const openMatch = line.match(/^\s*(`{3,}|~{3,})/);
-        if (openMatch) {
-          inFence = true;
-          fenceChar = openMatch[1][0];
-          fenceLen = openMatch[1].length;
-          continue;
-        }
-        const mdImgRe = /!\[[^\]]*\]\(\s*([^\s)]+)(?:\s+"[^"]*")?\s*\)/g;
-        let m;
-        while ((m = mdImgRe.exec(line)) !== null) {
-          addUrl(m[1]);
-        }
-        const htmlImgRe = /<img\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi;
-        while ((m = htmlImgRe.exec(line)) !== null) {
-          addUrl(m[1]);
-        }
-      } else {
-        const closeRe = new RegExp(`^\\s*${fenceChar}{${fenceLen},}\\s*$`);
-        if (closeRe.test(line)) {
-          inFence = false;
-        }
-      }
-    }
-
-    return urls;
-  }
-
-  /**
-   * Rewrite downloaded image URLs in markdown outside fenced code blocks.
-   * @param {string} markdown
-   * @param {Map<string, string>} urlToRelPath
-   * @returns {string}
-   */
-  function rewriteImageUrls(markdown, urlToRelPath) {
-    if (urlToRelPath.size === 0) return markdown;
-    const lines = String(markdown || '').split(/\r?\n/);
-    const out = [];
-    let inFence = false;
-    let fenceChar = '';
-    let fenceLen = 0;
-
-    for (const line of lines) {
-      if (!inFence) {
-        const openMatch = line.match(/^\s*(`{3,}|~{3,})/);
-        if (openMatch) {
-          inFence = true;
-          fenceChar = openMatch[1][0];
-          fenceLen = openMatch[1].length;
-          out.push(line);
-          continue;
-        }
-        let updated = line.replace(
-          /!\[([^\]]*)\]\(\s*([^\s)]+)(\s+"[^"]*")?\s*\)/g,
-          (full, alt, url, titlePart) => {
-            const rel = urlToRelPath.get(url);
-            if (!rel) return full;
-            return '!' + '[' + alt + '](' + rel + (titlePart || '') + ')';
-          }
-        );
-        updated = updated.replace(
-          /(<img\b[^>]*\bsrc=)(["'])([^"']+)(\2)/gi,
-          (full, prefix, quote, url, closeQuote) => {
-            const rel = urlToRelPath.get(url);
-            if (!rel) return full;
-            return `${prefix}${quote}${rel}${closeQuote}`;
-          }
-        );
-        out.push(updated);
-      } else {
-        const closeRe = new RegExp(`^\\s*${fenceChar}{${fenceLen},}\\s*$`);
-        if (closeRe.test(line)) {
-          inFence = false;
-        }
-        out.push(line);
-      }
-    }
-
-    return out.join('\n');
   }
 
   /**
@@ -530,46 +442,6 @@
       }
       throw new Error(`HTTP ${resp.status} for ${url}`);
     }
-  }
-
-  /**
-   * Derive a unique safe filename under assets/ for a downloaded image URL.
-   * @param {string} urlStr
-   * @param {string} contentType
-   * @param {Set<string>} usedNames
-   * @returns {string}
-   */
-  function makeAssetFilename(urlStr, contentType, usedNames) {
-    let base = 'image';
-    let ext = '';
-    try {
-      const u = new URL(urlStr);
-      const seg = decodeURIComponent(u.pathname.split('/').pop() || '');
-      const cleaned = seg.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
-      if (cleaned) {
-        const dot = cleaned.lastIndexOf('.');
-        if (dot > 0 && dot < cleaned.length - 1) {
-          base = cleaned.slice(0, dot);
-          ext = cleaned.slice(dot + 1).toLowerCase();
-        } else {
-          base = cleaned;
-        }
-      }
-    } catch (_) {
-      // Keep default base.
-    }
-    if (!ext) {
-      const ct = String(contentType || '').split(';')[0].trim().toLowerCase();
-      ext = MIME_EXTENSIONS[ct] || 'bin';
-    }
-    let candidate = `${base}.${ext}`;
-    let n = 2;
-    while (usedNames.has(candidate)) {
-      candidate = `${base}-${n}.${ext}`;
-      n++;
-    }
-    usedNames.add(candidate);
-    return candidate;
   }
 
   // Precompute CRC-32 table for ZIP archive creation.
@@ -702,6 +574,31 @@
   }
 
   /**
+   * Check whether a parsed DeepWiki HTML payload belongs to the expected owner/repo.
+   * @param {string} html
+   * @param {string} owner
+   * @param {string} repo
+   * @returns {boolean}
+   */
+  function htmlMatchesRepo(html, owner, repo) {
+    if (!html || !owner || !repo) return false;
+    try {
+      const parsed = parseWikiFromHtml(html);
+      const meta = parsed.metadata || {};
+      const parsedRepo =
+        parseOwnerRepo(meta.repo_full_name) ||
+        parseOwnerRepo(meta.repo_name);
+      return Boolean(
+        parsedRepo &&
+        parsedRepo.owner.toLowerCase() === owner.toLowerCase() &&
+        parsedRepo.repo.toLowerCase() === repo.toLowerCase()
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /**
    * Extract a full DeepWiki repository archive atomically into an in-memory ZIP.
    * Aborts cleanly without returning a partial archive if any request fails.
    * @param {object} opts
@@ -721,14 +618,37 @@
       backoffFloorMs,
     } = opts;
 
-    const parsed = parseWikiFromHtml(html);
-    const meta = parsed.metadata || {};
     const cleanRepoUrl = String(repoUrl || '').replace(/\/+$/, '');
+    const urlRepo = parseOwnerRepo(cleanRepoUrl);
+    const delayMs = Math.max(0, Number(delaySeconds) || 0) * 1000;
+    const fetchOpts = { fetchFn, sleepFn, nowFn, onPause, maxRetries, backoffFloorMs };
+    let requestsMade = 0;
+
+    const sequentialFetch = async (url) => {
+      if (requestsMade > 0 && delayMs > 0) {
+        await waitWithCountdown(delayMs, 'request delay', { sleepFn, onPause });
+      }
+      requestsMade++;
+      return fetchWithRetry(url, fetchOpts);
+    };
+
+    // Next.js SPA navigations keep earlier __next_f scripts in the DOM.
+    // Fetch fresh HTML for the active repo when the DOM payload belongs to another repo.
+    let sourceHtml = html;
+    if (urlRepo && !htmlMatchesRepo(sourceHtml, urlRepo.owner, urlRepo.repo)) {
+      onProgress(`Loading ${urlRepo.owner}/${urlRepo.repo}...`);
+      const freshUrl = `https://deepwiki.com/${urlRepo.owner}/${urlRepo.repo}`;
+      const resp = await sequentialFetch(freshUrl);
+      sourceHtml = await resp.text();
+    }
+
+    const parsed = parseWikiFromHtml(sourceHtml);
+    const meta = parsed.metadata || {};
 
     const parsedRepo =
       parseOwnerRepo(meta.repo_full_name) ||
       parseOwnerRepo(meta.repo_name) ||
-      parseOwnerRepo(cleanRepoUrl);
+      urlRepo;
     const owner = parsedRepo ? parsedRepo.owner : '';
     const repo = parsedRepo ? parsedRepo.repo : '';
     if (!owner || !repo) {
@@ -743,18 +663,7 @@
       throw new Error('Could not determine repository commit hash from DeepWiki payload');
     }
 
-    const { toc, flat } = buildTocTree(parsed.pages, sidebarSlugs);
-    const delayMs = Math.max(0, Number(delaySeconds) || 0) * 1000;
-    const fetchOpts = { fetchFn, sleepFn, nowFn, onPause, maxRetries, backoffFloorMs };
-    let requestsMade = 0;
-
-    const sequentialFetch = async (url) => {
-      if (requestsMade > 0 && delayMs > 0) {
-        await waitWithCountdown(delayMs, 'request delay', { sleepFn, onPause });
-      }
-      requestsMade++;
-      return fetchWithRetry(url, fetchOpts);
-    };
+    const { toc, flat, sourceSlugs } = buildTocTree(parsed.pages, sidebarSlugs);
 
     // Resolve all pages (sequentially fetching any missing pages).
     const resolvedPages = [];
@@ -765,7 +674,8 @@
 
       let content = page.content;
       if (!page.resolved) {
-        const pageUrl = `${deepwikiUrl}/${node.slug}`;
+        const fetchSlug = sourceSlugs[i] || node.slug;
+        const pageUrl = `${deepwikiUrl}/${fetchSlug}`;
         const resp = await sequentialFetch(pageUrl);
         const pageHtml = await resp.text();
         const subParsed = parseWikiFromHtml(pageHtml);
@@ -778,46 +688,12 @@
       resolvedPages.push({ node, content });
     }
 
-    // Collect and download deduplicated images.
-    const allImageUrls = [];
-    const imageSeen = new Set();
-    for (const rp of resolvedPages) {
-      for (const u of collectImageUrls(rp.content)) {
-        if (!imageSeen.has(u)) {
-          imageSeen.add(u);
-          allImageUrls.push(u);
-        }
-      }
-    }
-
-    const usedAssetNames = new Set();
-    const urlToRelPath = new Map();
-    const assetsManifest = [];
-    const zipEntries = [];
-
-    for (let i = 0; i < allImageUrls.length; i++) {
-      const imgUrl = allImageUrls[i];
-      onProgress(`Downloading images for ${title}: ${i + 1}/${allImageUrls.length}`);
-      const resp = await sequentialFetch(imgUrl);
-      const contentType = resp.headers && resp.headers.get ? resp.headers.get('Content-Type') || '' : '';
-      const buf = new Uint8Array(await resp.arrayBuffer());
-      const filename = makeAssetFilename(imgUrl, contentType, usedAssetNames);
-      const assetPath = `assets/${filename}`;
-      urlToRelPath.set(imgUrl, `../${assetPath}`);
-      assetsManifest.push({
-        path: assetPath,
-        original_url: imgUrl,
-        mime_type: contentType || 'application/octet-stream',
-      });
-      zipEntries.push({ path: assetPath, content: buf });
-    }
-
     // Finalize articles and extract diagrams.
+    const zipEntries = [];
     const diagramsManifest = [];
     for (const rp of resolvedPages) {
-      const finalMd = rewriteImageUrls(rp.content, urlToRelPath);
-      zipEntries.push({ path: rp.node.file, content: finalMd });
-      const { diagrams, files } = extractDiagrams(finalMd, rp.node.slug);
+      zipEntries.push({ path: rp.node.file, content: rp.content });
+      const { diagrams, files } = extractDiagrams(rp.content, rp.node.slug);
       diagramsManifest.push(...diagrams);
       for (const df of files) {
         zipEntries.push(df);
@@ -836,7 +712,7 @@
       extracted_at: extractedAt,
       ...(meta.generated_at ? { generated_at: meta.generated_at } : {}),
       toc,
-      assets: assetsManifest,
+      assets: [],
       diagrams: diagramsManifest,
     };
 
@@ -848,7 +724,7 @@
     onProgress(`Packing ${title} archive (${zipEntries.length} files)...`);
     const zipBytes = buildZip(zipEntries);
     const zipFilename = `${owner}-${repo}-deepwiki.zip`;
-    onProgress(`Done: ${zipFilename} (${resolvedPages.length} pages, ${assetsManifest.length} images, ${diagramsManifest.length} diagrams)`);
+    onProgress(`Done: ${zipFilename} (${resolvedPages.length} pages, ${diagramsManifest.length} diagrams)`);
 
     return {
       zipFilename,
@@ -856,23 +732,27 @@
       manifest,
       stats: {
         pages: resolvedPages.length,
-        images: assetsManifest.length,
+        images: 0,
         diagrams: diagramsManifest.length,
       },
     };
   }
 
   /**
-   * Collect sidebar link slugs from the live DeepWiki DOM.
+   * Collect sidebar link slugs from the live DeepWiki DOM for the active repo.
    * @param {Document} doc
+   * @param {string} [owner]
+   * @param {string} [repo]
    * @returns {Record<string, string>}
    */
-  function collectSidebarSlugs(doc) {
+  function collectSidebarSlugs(doc, owner, repo) {
     const map = {};
     if (!doc || !doc.querySelectorAll) return map;
+    const prefix = owner && repo ? `/${owner.toLowerCase()}/${repo.toLowerCase()}/` : null;
     const links = doc.querySelectorAll('a[href]');
     for (const a of links) {
       const href = a.getAttribute('href') || '';
+      if (prefix && !href.toLowerCase().startsWith(prefix)) continue;
       const m = href.match(/^\/[^/]+\/[^/]+\/([0-9]+(?:\.[0-9]+)*-[^/?#]+)$/);
       if (m) {
         const slug = m[1];
@@ -902,17 +782,6 @@
     return DEFAULT_DELAY_SECONDS;
   }
 
-  function saveDelay(val) {
-    try {
-      if (typeof GM_setValue === 'function') {
-        GM_setValue(STORAGE_KEY_DELAY, val);
-      }
-      localStorage.setItem(STORAGE_KEY_DELAY, String(val));
-    } catch (_) {
-      // Ignore storage access errors.
-    }
-  }
-
   function triggerDownload(filename, bytes) {
     const blob = new Blob([bytes], { type: 'application/zip' });
     const url = URL.createObjectURL(blob);
@@ -925,119 +794,188 @@
     setTimeout(() => URL.revokeObjectURL(url), 10000);
   }
 
-  function mountUi() {
-    if (document.getElementById('dw-extractor-panel')) return;
+  function getActiveRepo() {
     const segs = window.location.pathname.split('/').filter(Boolean);
-    if (segs.length < 2) return;
+    if (segs.length < 2) return null;
+    return { owner: segs[0], repo: segs[1] };
+  }
 
-    const panel = document.createElement('div');
-    panel.id = 'dw-extractor-panel';
-    panel.style.cssText = [
-      'position:fixed',
-      'right:16px',
-      'bottom:16px',
-      'z-index:2147483647',
-      'background:#181818',
-      'color:#e5e5e5',
-      'border:1px solid #333',
-      'border-radius:10px',
-      'padding:12px 14px',
-      'font-family:system-ui,-apple-system,sans-serif',
-      'font-size:13px',
-      'box-shadow:0 8px 24px rgba(0,0,0,0.45)',
-      'min-width:260px',
-      'max-width:360px',
-    ].join(';');
+  function findHeaderButtons() {
+    const buttons = Array.from(document.querySelectorAll('button'));
+    const editBtn = buttons.find((el) => /edit wiki/i.test(el.textContent || ''));
+    const shareBtn = buttons.find((el) => /^\s*share\s*$/i.test(el.textContent || ''));
+    if (!shareBtn || !shareBtn.parentElement) return null;
+    return { container: shareBtn.parentElement, editBtn, shareBtn };
+  }
 
-    const controls = document.createElement('div');
-    controls.style.cssText = 'display:flex;align-items:center;gap:8px;margin-bottom:8px;';
+  function patchHistoryForSpa() {
+    if (window.__dwExtractorHistoryPatched) return;
+    window.__dwExtractorHistoryPatched = true;
+    for (const method of ['pushState', 'replaceState']) {
+      const original = history[method];
+      if (typeof original !== 'function') continue;
+      history[method] = function (...args) {
+        const ret = original.apply(this, args);
+        window.dispatchEvent(new Event(LOCATION_EVENT));
+        return ret;
+      };
+    }
+  }
 
-    const btn = document.createElement('button');
-    btn.textContent = 'Export DeepWiki ZIP';
-    btn.style.cssText = [
-      'flex:1',
-      'background:#2563eb',
-      'color:#fff',
-      'border:none',
-      'border-radius:6px',
-      'padding:6px 10px',
-      'font-size:13px',
-      'font-weight:600',
-      'cursor:pointer',
-    ].join(';');
-
-    const delayLabel = document.createElement('label');
-    delayLabel.style.cssText = 'display:flex;align-items:center;gap:4px;font-size:12px;color:#bbb;';
-    delayLabel.textContent = 'Delay (s):';
-
-    const delayInput = document.createElement('input');
-    delayInput.type = 'number';
-    delayInput.min = '0';
-    delayInput.step = '0.5';
-    delayInput.value = String(readSavedDelay());
-    delayInput.style.cssText = 'width:52px;background:#242424;color:#fff;border:1px solid #444;border-radius:4px;padding:3px 5px;font-size:12px;';
-    delayInput.addEventListener('change', () => {
-      const v = Math.max(0, Number(delayInput.value) || 0);
-      delayInput.value = String(v);
-      saveDelay(v);
-    });
-    delayLabel.appendChild(delayInput);
-
-    controls.appendChild(btn);
-    controls.appendChild(delayLabel);
-
-    // Two-line overlay: permanent progress line + separate pause timer line.
-    const progressLine = document.createElement('div');
-    progressLine.id = 'dw-extractor-progress';
-    progressLine.style.cssText = 'font-size:12px;color:#d4d4d4;min-height:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
-    progressLine.textContent = 'Ready to export';
-
-    const pauseLine = document.createElement('div');
-    pauseLine.id = 'dw-extractor-pause';
-    pauseLine.style.cssText = 'font-size:12px;color:#fbbf24;min-height:18px;margin-top:2px;';
-    pauseLine.textContent = '';
-
-    panel.appendChild(controls);
-    panel.appendChild(progressLine);
-    panel.appendChild(pauseLine);
-    document.body.appendChild(panel);
+  function mountUi() {
+    patchHistoryForSpa();
 
     let running = false;
+    let resetTimer = null;
+    let lastRepoKey = '';
+
+    const clearResetTimer = () => {
+      if (resetTimer !== null) {
+        clearTimeout(resetTimer);
+        resetTimer = null;
+      }
+    };
+
+    const getButton = () => document.getElementById(EXPORT_BUTTON_ID);
+
+    const setButtonState = (label, title) => {
+      const btn = getButton();
+      if (!btn) return;
+      btn.textContent = label;
+      btn.title = title || label;
+    };
+
     const runExport = async () => {
       if (running) return;
+      const active = getActiveRepo();
+      if (!active) return;
       running = true;
-      btn.disabled = true;
-      btn.style.opacity = '0.6';
-      pauseLine.textContent = '';
+      clearResetTimer();
+      const btn = getButton();
+      if (btn) btn.disabled = true;
+
+      let latestProgress = `Exporting ${active.owner}/${active.repo}...`;
+      setButtonState('Exporting...', latestProgress);
+
       try {
-        const repoUrl = `${window.location.origin}/${segs[0]}/${segs[1]}`;
+        const repoUrl = `${window.location.origin}/${active.owner}/${active.repo}`;
         const html = document.documentElement.outerHTML;
-        const delaySeconds = Math.max(0, Number(delayInput.value) || 0);
-        saveDelay(delaySeconds);
+        const delaySeconds = readSavedDelay();
         const result = await extractArchive({
           html,
           repoUrl,
           delaySeconds,
-          sidebarSlugs: collectSidebarSlugs(document),
+          sidebarSlugs: collectSidebarSlugs(document, active.owner, active.repo),
           onProgress: (msg) => {
-            progressLine.textContent = msg;
+            latestProgress = msg;
+            const pageMatch = msg.match(/(\d+\/\d+)\s+pages/);
+            if (pageMatch) {
+              setButtonState(`Exporting ${pageMatch[1]}`, msg);
+            } else if (msg.startsWith('Loading ')) {
+              setButtonState('Loading...', msg);
+            } else if (msg.startsWith('Packing ')) {
+              setButtonState('Packing...', msg);
+            } else if (msg.startsWith('Done:')) {
+              setButtonState('Exported', msg);
+            } else {
+              setButtonState('Exporting...', msg);
+            }
           },
           onPause: (secs, reason) => {
-            pauseLine.textContent = secs > 0 ? `Paused (${reason}): resuming in ${secs}s...` : '';
+            if (secs > 0) {
+              setButtonState(`Paused (${secs}s)`, `Paused (${reason}): resuming in ${secs}s...`);
+            } else {
+              setButtonState('Exporting...', latestProgress);
+            }
           },
         });
         triggerDownload(result.zipFilename, result.zipBytes);
+        setButtonState('Exported', `Downloaded ${result.zipFilename}`);
       } catch (err) {
-        progressLine.textContent = `Export aborted: ${err && err.message ? err.message : String(err)}`;
-        pauseLine.textContent = '';
+        const msg = err && err.message ? err.message : String(err);
+        setButtonState('Export failed', `Export aborted: ${msg}`);
       } finally {
         running = false;
-        btn.disabled = false;
-        btn.style.opacity = '1';
+        const currentBtn = getButton();
+        if (currentBtn) currentBtn.disabled = false;
+        resetTimer = setTimeout(() => {
+          if (!running) setButtonState('Export ZIP', 'Export DeepWiki ZIP');
+        }, 4000);
       }
     };
 
-    btn.addEventListener('click', runExport);
+    const syncButton = () => {
+      const active = getActiveRepo();
+      const existing = getButton();
+      if (!active) {
+        lastRepoKey = '';
+        if (existing) existing.remove();
+        return;
+      }
+
+      const repoKey = `${active.owner}/${active.repo}`;
+      if (repoKey !== lastRepoKey) {
+        lastRepoKey = repoKey;
+        if (!running && existing) {
+          clearResetTimer();
+          existing.textContent = 'Export ZIP';
+          existing.title = `Export ${repoKey} as ZIP`;
+        }
+      }
+
+      const header = findHeaderButtons();
+      if (!header) return;
+
+      if (existing) {
+        if (existing.parentElement !== header.container || existing.nextElementSibling !== header.shareBtn) {
+          header.container.insertBefore(existing, header.shareBtn);
+        }
+        return;
+      }
+
+      const btn = document.createElement('button');
+      btn.id = EXPORT_BUTTON_ID;
+      btn.type = 'button';
+      btn.textContent = 'Export ZIP';
+      btn.title = `Export ${repoKey} as ZIP`;
+      btn.setAttribute('aria-label', 'Export DeepWiki ZIP');
+      if (header.editBtn && typeof header.editBtn.className === 'string' && header.editBtn.className.trim()) {
+        btn.className = header.editBtn.className;
+      } else {
+        btn.style.cssText = [
+          'display:inline-flex',
+          'align-items:center',
+          'gap:6px',
+          'padding:6px 12px',
+          'border-radius:6px',
+          'border:1px solid rgba(128,128,128,0.35)',
+          'background:transparent',
+          'color:inherit',
+          'font-size:14px',
+          'cursor:pointer',
+        ].join(';');
+      }
+      btn.addEventListener('click', runExport);
+      header.container.insertBefore(btn, header.shareBtn);
+    };
+
+    let syncQueued = false;
+    const scheduleSync = () => {
+      if (syncQueued) return;
+      syncQueued = true;
+      requestAnimationFrame(() => {
+        syncQueued = false;
+        syncButton();
+      });
+    };
+
+    syncButton();
+    window.addEventListener('popstate', scheduleSync);
+    window.addEventListener(LOCATION_EVENT, scheduleSync);
+
+    const observer = new MutationObserver(scheduleSync);
+    observer.observe(document.body, { childList: true, subtree: true });
+
     if (typeof GM_registerMenuCommand === 'function') {
       GM_registerMenuCommand('Export DeepWiki ZIP', runExport);
     }
@@ -1061,11 +999,11 @@
       makeSlug,
       buildTocTree,
       extractDiagrams,
-      collectImageUrls,
-      rewriteImageUrls,
       parseRetryAfter,
       fetchWithRetry,
       parseOwnerRepo,
+      htmlMatchesRepo,
+      collectSidebarSlugs,
       buildZip,
       extractArchive,
     };
