@@ -70,6 +70,9 @@ var lookPath = exec.LookPath
 // Ensure guarantees that a local cache directory exists for opts.GitHubURL at opts.CommitHash
 // matching opts.Mode, reusing complete caches where allowed and cleaning up on failure.
 func Ensure(ctx context.Context, opts Options) (*Result, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if opts.Mode == "" || opts.Mode == ModeNone {
 		return &Result{
 			Mode:       ModeNone,
@@ -132,11 +135,22 @@ func Ensure(ctx context.Context, opts Options) (*Result, error) {
 
 	if err := cloneAndCheckout(ctx, gitBin, opts, cacheDir, citedFiles); err != nil {
 		_ = os.RemoveAll(cacheDir)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		_ = os.RemoveAll(cacheDir)
 		return nil, err
 	}
 
 	res, err := buildResult(opts.Mode, opts.CommitHash, cacheDir, citedFiles, opts.Warn, opts.Verbose)
 	if err != nil {
+		_ = os.RemoveAll(cacheDir)
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		_ = os.RemoveAll(cacheDir)
 		return nil, err
 	}
@@ -210,8 +224,12 @@ func cloneAndCheckout(ctx context.Context, gitBin string, opts Options, cacheDir
 		if opts.Progress != nil {
 			fmt.Fprintf(opts.Progress, "  Fetching commit %s from %s (shallow full mode)...\n", shortHash(opts.CommitHash), opts.GitHubURL)
 		}
-		if err := shallowFetchFullCommit(ctx, gitBin, opts.GitHubURL, opts.CommitHash, cacheDir, gitOut); err == nil {
+		err := shallowFetchFullCommit(ctx, gitBin, opts.GitHubURL, opts.CommitHash, cacheDir, gitOut)
+		if err == nil {
 			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		// Fallback to standard clone when the remote does not support single-commit shallow fetch.
 		_ = os.RemoveAll(cacheDir)
@@ -229,6 +247,9 @@ func cloneAndCheckout(ctx context.Context, gitBin string, opts Options, cacheDir
 	}
 	cloneArgs = append(cloneArgs, "--no-checkout", "--", opts.GitHubURL, cacheDir)
 	if err := runGit(ctx, gitBin, "", gitOut, cloneArgs...); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("git clone %s: %w", opts.GitHubURL, err)
 	}
 
@@ -245,6 +266,9 @@ func cloneAndCheckout(ctx context.Context, gitBin string, opts Options, cacheDir
 		}
 		sparseArgs := append([]string{"sparse-checkout", "set", "--no-cone", "--"}, sparsePatterns(citedFiles)...)
 		if err := runGit(ctx, gitBin, cacheDir, gitOut, sparseArgs...); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return fmt.Errorf("git sparse-checkout set: %w", err)
 		}
 	}
@@ -287,6 +311,8 @@ func shallowFetchFullCommit(ctx context.Context, gitBin, repoURL, commitHash, ca
 func verifyCommit(ctx context.Context, gitBin, cacheDir, commitHash string, blobless bool, gitOut io.Writer) error {
 	if err := runGit(ctx, gitBin, cacheDir, nil, "rev-parse", "--verify", commitHash+"^{commit}"); err == nil {
 		return nil
+	} else if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	fetchArgs := []string{"fetch"}
 	if gitOut != nil {
@@ -297,6 +323,9 @@ func verifyCommit(ctx context.Context, gitBin, cacheDir, commitHash string, blob
 	}
 	fetchArgs = append(fetchArgs, "origin", commitHash)
 	if err := runGit(ctx, gitBin, cacheDir, gitOut, fetchArgs...); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("commit %s not found: %w", commitHash, err)
 	}
 	return nil
@@ -310,6 +339,8 @@ func checkoutCommit(ctx context.Context, gitBin, cacheDir, commitHash string, bl
 	checkoutArgs = append(checkoutArgs, commitHash)
 	if err := runGit(ctx, gitBin, cacheDir, gitOut, checkoutArgs...); err == nil {
 		return nil
+	} else if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	// Fallback: fetch the specific commit if it was not included in the initial clone refs.
 	fetchArgs := []string{"fetch"}
@@ -321,16 +352,26 @@ func checkoutCommit(ctx context.Context, gitBin, cacheDir, commitHash string, bl
 	}
 	fetchArgs = append(fetchArgs, "origin", commitHash)
 	if err := runGit(ctx, gitBin, cacheDir, gitOut, fetchArgs...); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("git checkout %s failed: %w", commitHash, err)
 	}
 	if err := runGit(ctx, gitBin, cacheDir, gitOut, checkoutArgs...); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("git checkout %s failed: %w", commitHash, err)
 	}
 	return nil
 }
 
 func runGit(ctx context.Context, gitBin, dir string, gitOut io.Writer, args ...string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	cmd := exec.CommandContext(ctx, gitBin, args...)
+	configureGitCmd(cmd)
 	if dir != "" {
 		cmd.Dir = dir
 	}
@@ -342,7 +383,34 @@ func runGit(ctx context.Context, gitBin, dir string, gitOut io.Writer, args ...s
 		cmd.Stderr = &stderr
 	}
 	cmd.Stdout = io.Discard
-	if err := cmd.Run(); err != nil {
+	if err := cmd.Start(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
+	pid := cmd.Process.Pid
+	waitDone := make(chan struct{})
+	watcherDone := make(chan struct{})
+	go func() {
+		defer close(watcherDone)
+		select {
+		case <-ctx.Done():
+			killGitProcessGroup(pid)
+		case <-waitDone:
+		}
+	}()
+	err := cmd.Wait()
+	close(waitDone)
+	<-watcherDone
+	if ctx.Err() != nil {
+		killGitProcessGroup(pid)
+		return ctx.Err()
+	}
+	if err != nil {
+		if errors.Is(err, exec.ErrWaitDelay) {
+			killGitProcessGroup(pid)
+		}
 		msg := strings.TrimSpace(stderr.String())
 		if msg != "" {
 			return fmt.Errorf("%w: %s", err, msg)
