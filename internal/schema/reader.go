@@ -235,12 +235,41 @@ func assembleArchive(manifestBytes []byte, readFile func(rel string) ([]byte, er
 		Diagrams: make(map[string]string),
 	}
 
-	for _, node := range FlattenTOC(m.TOC) {
-		data, err := readFile(node.File)
-		if err != nil {
-			return nil, fmt.Errorf("missing or unreadable article file %q for toc node %q: %w", node.File, node.Slug, err)
+	usedSlugs := make(map[string]bool)
+	rawToSafe := make(map[string]string)
+	var loadNodes func(nodes []TocNode) error
+	loadNodes = func(nodes []TocNode) error {
+		for i := range nodes {
+			node := &nodes[i]
+			data, err := readFile(node.File)
+			if err != nil {
+				return fmt.Errorf("missing or unreadable article file %q for toc node %q: %w", node.File, node.Slug, err)
+			}
+			base := SanitizeSlug(node.Slug)
+			safeSlug := base
+			for n := 2; usedSlugs[safeSlug]; n++ {
+				safeSlug = fmt.Sprintf("%s-%d", base, n)
+			}
+			usedSlugs[safeSlug] = true
+			rawToSafe[node.Slug] = safeSlug
+			node.Slug = safeSlug
+			arch.Articles[safeSlug] = string(data)
+			if len(node.Children) > 0 {
+				if err := loadNodes(node.Children); err != nil {
+					return err
+				}
+			}
 		}
-		arch.Articles[node.Slug] = string(data)
+		return nil
+	}
+	if err := loadNodes(arch.Manifest.TOC); err != nil {
+		return nil, err
+	}
+
+	for i := range arch.Manifest.Diagrams {
+		if safe, ok := rawToSafe[arch.Manifest.Diagrams[i].ArticleSlug]; ok {
+			arch.Manifest.Diagrams[i].ArticleSlug = safe
+		}
 	}
 
 	for _, asset := range m.Assets {

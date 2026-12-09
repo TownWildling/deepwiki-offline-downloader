@@ -92,6 +92,40 @@ func FlattenTOC(nodes []TocNode) []TocNode {
 	return out
 }
 
+// SanitizeSlug converts a TOC slug into a cross-platform, filesystem-safe slug.
+// Characters outside [a-zA-Z0-9._-] are replaced with '-', consecutive hyphens
+// are collapsed, and leading/trailing hyphens or dots are trimmed.
+func SanitizeSlug(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	prevDash := false
+	for _, r := range raw {
+		isSafe := (r >= 'a' && r <= 'z') ||
+			(r >= 'A' && r <= 'Z') ||
+			(r >= '0' && r <= '9') ||
+			r == '.' || r == '_' || r == '-'
+		if isSafe {
+			if r == '-' {
+				if prevDash {
+					continue
+				}
+				prevDash = true
+			} else {
+				prevDash = false
+			}
+			b.WriteRune(r)
+		} else if !prevDash {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	cleaned := strings.Trim(b.String(), "-.")
+	if cleaned == "" {
+		return "page"
+	}
+	return cleaned
+}
+
 // BuildIDToSlugMap builds a lookup table from TocNode.ID to TocNode.Slug across the TOC tree.
 func BuildIDToSlugMap(nodes []TocNode) map[string]string {
 	flat := FlattenTOC(nodes)

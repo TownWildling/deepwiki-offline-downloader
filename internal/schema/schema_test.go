@@ -340,3 +340,66 @@ func TestLoadArchiveValidationErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadArchiveSanitizesUnsafeSlugs(t *testing.T) {
+	m := sampleManifest()
+	m.TOC = []TocNode{
+		{
+			ID:    "1.3",
+			Title: "Getting Started: Development Environment",
+			Slug:  "1.3-getting-started:-development-environment",
+			File:  "articles/1.3-getting-started:-development-environment.md",
+		},
+		{
+			ID:    "13.2",
+			Title: "CLI Tunnel Client (Rust)",
+			Slug:  "13.2-cli-tunnel-client-(rust)",
+			File:  "articles/13.2-cli-tunnel-client-(rust).md",
+		},
+	}
+	m.Assets = nil
+	m.Diagrams = []DiagramEntry{
+		{
+			ArticleSlug: "1.3-getting-started:-development-environment",
+			Index:       1,
+			Format:      "mermaid",
+			File:        "diagrams/1.3-getting-started:-development-environment-1.mmd",
+		},
+	}
+
+	manifestBytes, err := json.Marshal(m)
+	if err != nil {
+		t.Fatalf("marshal manifest: %v", err)
+	}
+	files := map[string][]byte{
+		"manifest.json":                                            manifestBytes,
+		"articles/1.3-getting-started:-development-environment.md": []byte("# Dev Env\n"),
+		"articles/13.2-cli-tunnel-client-(rust).md":                []byte("# Tunnel\n"),
+	}
+
+	zipPath := filepath.Join(t.TempDir(), "unsafe-slugs.zip")
+	writeZipArchive(t, zipPath, "", files)
+
+	arch, err := LoadArchive(zipPath)
+	if err != nil {
+		t.Fatalf("LoadArchive error: %v", err)
+	}
+
+	wantSlug1 := "1.3-getting-started-development-environment"
+	wantSlug2 := "13.2-cli-tunnel-client-rust"
+	if arch.Manifest.TOC[0].Slug != wantSlug1 {
+		t.Fatalf("TOC[0].Slug = %q, want %q", arch.Manifest.TOC[0].Slug, wantSlug1)
+	}
+	if arch.Manifest.TOC[1].Slug != wantSlug2 {
+		t.Fatalf("TOC[1].Slug = %q, want %q", arch.Manifest.TOC[1].Slug, wantSlug2)
+	}
+	if arch.Manifest.Diagrams[0].ArticleSlug != wantSlug1 {
+		t.Fatalf("Diagrams[0].ArticleSlug = %q, want %q", arch.Manifest.Diagrams[0].ArticleSlug, wantSlug1)
+	}
+	if _, ok := arch.Articles[wantSlug1]; !ok {
+		t.Fatalf("missing sanitized article key %q", wantSlug1)
+	}
+	if _, ok := arch.Articles[wantSlug2]; !ok {
+		t.Fatalf("missing sanitized article key %q", wantSlug2)
+	}
+}
