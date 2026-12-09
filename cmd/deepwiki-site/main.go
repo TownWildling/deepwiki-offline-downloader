@@ -10,9 +10,12 @@ import (
 	"os/signal"
 	"path"
 	"path/filepath"
+	"runtime"
+	"runtime/pprof"
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 
 	"deepwiki-site/internal/citation"
 	"deepwiki-site/internal/codecache"
@@ -111,6 +114,8 @@ Flags:
   --port <num>             Bind port when using --serve (default 8000)
   --no-open                Do not open the browser when using --serve
   -v, --verbose            Show git progress and list individual missing cited files
+  --cpuprofile <file>      Write a CPU profile to file
+  --memprofile <file>      Write a heap memory profile to file
   -h, --help               Show this help message
 `)
 }
@@ -170,8 +175,10 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 		serveNow  bool
 		host      string
 		port      int
-		noOpen    bool
-		verbose   bool
+		noOpen     bool
+		verbose    bool
+		cpuProfile string
+		memProfile string
 	)
 	fs.StringVar(&outDir, "o", "./dist", "output directory")
 	fs.StringVar(&outDir, "output", "./dist", "output directory")
@@ -187,19 +194,25 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 	fs.BoolVar(&noOpen, "no-open", false, "do not open browser")
 	fs.BoolVar(&verbose, "v", false, "show detailed progress")
 	fs.BoolVar(&verbose, "verbose", false, "show detailed progress")
+	fs.StringVar(&cpuProfile, "cpuprofile", "", "write CPU profile to file")
+	fs.StringVar(&memProfile, "memprofile", "", "write heap memory profile to file")
 
 	reordered := reorderArgs(rawArgs, map[string]bool{
-		"-o":          true,
-		"--output":    true,
-		"-output":     true,
-		"--base-path": true,
-		"-base-path":  true,
-		"--cache-dir": true,
-		"-cache-dir":  true,
-		"--host":      true,
-		"-host":       true,
-		"--port":      true,
-		"-port":       true,
+		"-o":           true,
+		"--output":     true,
+		"-output":      true,
+		"--base-path":  true,
+		"-base-path":   true,
+		"--cache-dir":  true,
+		"-cache-dir":   true,
+		"--host":       true,
+		"-host":        true,
+		"--port":       true,
+		"-port":        true,
+		"--cpuprofile": true,
+		"-cpuprofile":  true,
+		"--memprofile": true,
+		"-memprofile":  true,
 	})
 	if err := fs.Parse(reordered); err != nil {
 		printBuildUsage(stderr)
@@ -240,14 +253,39 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 		}
 	}
 
+	var cpuProfFile *os.File
+	if strings.TrimSpace(cpuProfile) != "" {
+		expandedProf, err := schema.ExpandPath(cpuProfile)
+		if err != nil {
+			return fmt.Errorf("expand cpuprofile path: %w", err)
+		}
+		cpuProfFile, err = os.Create(expandedProf)
+		if err != nil {
+			return fmt.Errorf("create cpu profile %q: %w", expandedProf, err)
+		}
+		if err := pprof.StartCPUProfile(cpuProfFile); err != nil {
+			_ = cpuProfFile.Close()
+			return fmt.Errorf("start cpu profile: %w", err)
+		}
+		defer func() {
+			if cpuProfFile != nil {
+				pprof.StopCPUProfile()
+				_ = cpuProfFile.Close()
+			}
+		}()
+	}
+
 	cleanBase := cleanBasePath(basePath)
 	for idx, archivePath := range archivePaths {
 		fmt.Fprintf(stdout, "[%d/%d] Loading %s...\n", idx+1, len(archivePaths), archivePath)
+		t0 := time.Now()
 		archive, err := schema.LoadArchive(archivePath)
 		if err != nil {
 			return fmt.Errorf("load archive %s: %w", archivePath, err)
 		}
+		loadDur := time.Since(t0)
 
+		tCache := time.Now()
 		citedFiles := citation.CollectCitedFiles(archive.Articles)
 		cacheRes, err := codecache.Ensure(ctx, codecache.Options{
 			GitHubURL:  archive.Manifest.GitHubURL,
@@ -263,6 +301,7 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 		if err != nil {
 			return err
 		}
+		cacheDur := time.Since(tCache)
 
 		targetDir := expandedOutDir
 		wikiBasePath := cleanBase
@@ -276,6 +315,7 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 		}
 
 		fmt.Fprintf(stdout, "  Generating site and Markdown layer for %s...\n", archive.Manifest.Title)
+		tModel := time.Now()
 		summary, err := model.Build(model.Options{
 			Archive: archive,
 			Cache:   cacheRes,
@@ -284,7 +324,9 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 		if err != nil {
 			return fmt.Errorf("build model layer for %s: %w", archive.Manifest.Title, err)
 		}
+		modelDur := time.Since(tModel)
 
+		tSite := time.Now()
 		if err := site.Build(site.Options{
 			Archive:    archive,
 			Cache:      cacheRes,
@@ -294,6 +336,7 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 		}); err != nil {
 			return fmt.Errorf("build human site for %s: %w", archive.Manifest.Title, err)
 		}
+		siteDur := time.Since(tSite)
 
 		if !single {
 			if err := site.WriteSiteMeta(targetDir, site.SiteMeta{
@@ -317,6 +360,10 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 		fmt.Fprintf(stdout, "Built %s (%s) -> %s\n", archive.Manifest.Title, shortCommit(archive.Manifest.CommitHash), targetDir)
 		fmt.Fprintf(stdout, "  Articles: %d | Snippets: %d | Code cache: %s (%d files)\n",
 			summary.ArticleCount, summary.SnippetCount, cacheRes.Mode, summary.CachedFileCount)
+		if verbose {
+			fmt.Fprintf(stdout, "  Timings: load=%s cache=%s model=%s site=%s\n",
+				loadDur.Round(time.Millisecond), cacheDur.Round(time.Millisecond), modelDur.Round(time.Millisecond), siteDur.Round(time.Millisecond))
+		}
 		if len(summary.MissingCitations) > 0 {
 			if verbose {
 				fmt.Fprintf(stderr, "warning: %d cited file(s) not found at commit %s\n",
@@ -337,6 +384,32 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 			return fmt.Errorf("build library catalog: %w", err)
 		}
 		fmt.Fprintf(stdout, "Updated library catalog (%d wiki(s)) -> %s\n", len(metas), expandedOutDir)
+	}
+
+	if cpuProfFile != nil {
+		pprof.StopCPUProfile()
+		if err := cpuProfFile.Close(); err != nil {
+			return fmt.Errorf("close cpu profile: %w", err)
+		}
+		cpuProfFile = nil
+	}
+	if strings.TrimSpace(memProfile) != "" {
+		expandedMem, err := schema.ExpandPath(memProfile)
+		if err != nil {
+			return fmt.Errorf("expand memprofile path: %w", err)
+		}
+		f, err := os.Create(expandedMem)
+		if err != nil {
+			return fmt.Errorf("create mem profile %q: %w", expandedMem, err)
+		}
+		runtime.GC()
+		if err := pprof.WriteHeapProfile(f); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("write mem profile: %w", err)
+		}
+		if err := f.Close(); err != nil {
+			return fmt.Errorf("close mem profile: %w", err)
+		}
 	}
 
 	if serveNow {
