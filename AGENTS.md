@@ -31,7 +31,7 @@ bash scripts/build-all.sh
 - Use `sindresorhus/awesome` for documentation examples and test fixtures.
 - Tag releases with component prefixes: `builder/vX.Y.Z` and `extractor/vX.Y.Z`.
 - Keep `version` in `cmd/deepwiki-site/main.go` and `@version` in `extractor/deepwiki-extractor.user.js` aligned with release tags.
-- Keep the Git repository in SHA-256 format when you rewrite history.
+- Keep the Git repository in SHA-1 format when you rewrite history.
 
 ## Writing and code rules
 
