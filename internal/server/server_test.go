@@ -47,13 +47,26 @@ func waitForLine(t *testing.T, buf *lockedBuffer) string {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if s := strings.TrimSpace(buf.String()); s != "" {
-			return s
+		s := buf.String()
+		if idx := strings.IndexByte(s, '\n'); idx != -1 {
+			return strings.TrimSpace(s[:idx])
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for server URL output")
 	return ""
+}
+
+func waitForSubstring(t *testing.T, buf *lockedBuffer, sub string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(buf.String(), sub) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %q in output %q", sub, buf.String())
 }
 
 func writeFixtureFile(t *testing.T, root, rel, content string) {
@@ -189,7 +202,7 @@ func TestServeFallsBackToNextFreePort(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	var out lockedBuffer
+	var out, errBuf lockedBuffer
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- Serve(ctx, Options{
@@ -198,13 +211,19 @@ func TestServeFallsBackToNextFreePort(t *testing.T) {
 			Port:   busyPort,
 			NoOpen: true,
 			Out:    &out,
+			Err:    &errBuf,
 		})
 	}()
 
 	activeURL := waitForLine(t, &out)
+	waitForSubstring(t, &out, "Press Ctrl-C to stop.")
 	busyURL := fmt.Sprintf("http://127.0.0.1:%d/", busyPort)
 	if activeURL == busyURL {
 		t.Fatalf("expected fallback away from busy port %d, got %q", busyPort, activeURL)
+	}
+	wantErrPrefix := fmt.Sprintf("Port %d is in use. Serving on ", busyPort)
+	if !strings.Contains(errBuf.String(), wantErrPrefix) {
+		t.Fatalf("stderr = %q, want substring %q", errBuf.String(), wantErrPrefix)
 	}
 
 	resp, err := http.Get(activeURL)

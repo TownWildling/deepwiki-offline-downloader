@@ -36,6 +36,7 @@ type Options struct {
 	Port        int
 	NoOpen      bool
 	Out         io.Writer
+	Err         io.Writer
 	OpenBrowser func(url string) error
 }
 
@@ -155,6 +156,10 @@ func Serve(ctx context.Context, opts Options) error {
 	if out == nil {
 		out = os.Stdout
 	}
+	errOut := opts.Err
+	if errOut == nil {
+		errOut = os.Stderr
+	}
 	openBrowser := opts.OpenBrowser
 	if openBrowser == nil {
 		openBrowser = defaultOpenBrowser
@@ -184,10 +189,18 @@ func Serve(ctx context.Context, opts Options) error {
 		return err
 	}
 
+	if boundPort != port {
+		fmt.Fprintf(errOut, "Port %d is in use. Serving on %d.\n", port, boundPort)
+	}
+
 	activeURL := fmt.Sprintf("http://%s/", net.JoinHostPort(host, strconv.Itoa(boundPort)))
 	if _, err := fmt.Fprintln(out, activeURL); err != nil {
 		_ = shutdownServer(srv, serveErr)
 		return fmt.Errorf("write active url: %w", err)
+	}
+	if _, err := fmt.Fprintln(out, "Press Ctrl-C to stop."); err != nil {
+		_ = shutdownServer(srv, serveErr)
+		return fmt.Errorf("write stop hint: %w", err)
 	}
 
 	if !opts.NoOpen {
