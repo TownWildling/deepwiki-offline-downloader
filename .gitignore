@@ -7,3 +7,4 @@ archives/*
 *.test
 coverage.out
 .DS_Store
+dist-prof/
