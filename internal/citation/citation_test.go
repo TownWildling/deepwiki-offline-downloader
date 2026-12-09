@@ -221,4 +221,14 @@ func TestExtractRelevantSourceFiles(t *testing.T) {
 	if !strings.Contains(sources, "Relevant source files") || !strings.Contains(sources, "[a.go](a.go)") {
 		t.Fatalf("unexpected extracted sources block:\n%s", sources)
 	}
+
+	// Unicode whose strings.ToLower changes UTF-8 byte length (e.g. İ U+0130) must not shift offsets.
+	unicodeMD := "# İstanbul Overview\n\n<DETAILS>\n<SUMMARY>Relevant source files</SUMMARY>\n- [b.go](b.go)\n</DETAILS>\n\nAfter.\n"
+	uBody, uSources := ExtractRelevantSourceFiles(unicodeMD)
+	if !strings.Contains(uBody, "# İstanbul Overview") || !strings.Contains(uBody, "After.") || strings.Contains(uBody, "Relevant source files") {
+		t.Fatalf("unicode body mismatch:\n%s", uBody)
+	}
+	if !strings.Contains(uSources, "[b.go](b.go)") {
+		t.Fatalf("unicode sources mismatch:\n%s", uSources)
+	}
 }

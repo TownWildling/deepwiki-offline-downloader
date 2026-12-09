@@ -459,3 +459,59 @@ func TestRelevantSourceFilesMovedToFooter(t *testing.T) {
 		t.Errorf("expected Relevant source files inside footer after </article>, got articleEnd=%d footerStart=%d sourcesIdx=%d", articleEnd, footerStart, sourcesIdx)
 	}
 }
+
+func TestBuildSkipsSiteRewriteWhenArchiveUnchanged(t *testing.T) {
+	outDir := t.TempDir()
+	archive := makeTestArchive()
+	if err := Build(Options{Archive: archive, OutDir: outDir}); err != nil {
+		t.Fatalf("initial Build failed: %v", err)
+	}
+
+	articlePath := filepath.Join(outDir, "wiki", "1-overview", "index.html")
+	if err := os.WriteFile(articlePath, []byte("sentinel"), 0o644); err != nil {
+		t.Fatalf("write sentinel: %v", err)
+	}
+
+	// Unchanged archive and options should skip rewriting HTML.
+	if err := Build(Options{Archive: archive, OutDir: outDir}); err != nil {
+		t.Fatalf("incremental Build failed: %v", err)
+	}
+	if got := readFileString(t, articlePath); got != "sentinel" {
+		t.Fatalf("expected unchanged Build to skip rewriting article HTML, got %q", got)
+	}
+
+	// Changing BasePath must invalidate the cache.
+	if err := Build(Options{Archive: archive, OutDir: outDir, BasePath: "/docs"}); err != nil {
+		t.Fatalf("BasePath Build failed: %v", err)
+	}
+	if got := readFileString(t, articlePath); !strings.Contains(got, `data-base-path="/docs"`) {
+		t.Fatalf("expected BasePath change to rebuild article HTML")
+	}
+
+	// Refresh=true must force a rebuild.
+	if err := os.WriteFile(articlePath, []byte("sentinel"), 0o644); err != nil {
+		t.Fatalf("write sentinel 2: %v", err)
+	}
+	if err := Build(Options{Archive: archive, OutDir: outDir, BasePath: "/docs", Refresh: true}); err != nil {
+		t.Fatalf("refresh Build failed: %v", err)
+	}
+	if got := readFileString(t, articlePath); got == "sentinel" {
+		t.Fatalf("expected Refresh=true to rebuild article HTML")
+	}
+}
+
+func TestLanguageForPathFastIndex(t *testing.T) {
+	cases := map[string]string{
+		"lib/main.go":    "Go",
+		"src/app.ts":     "TypeScript",
+		"Makefile":       "Makefile",
+		"Dockerfile":     "Docker",
+		"CMakeLists.txt": "CMake",
+		"no_ext_unknown": "Plain Text",
+	}
+	for path, want := range cases {
+		if got := LanguageForPath(path); got != want {
+			t.Errorf("LanguageForPath(%q) = %q, want %q", path, got, want)
+		}
+	}
+}

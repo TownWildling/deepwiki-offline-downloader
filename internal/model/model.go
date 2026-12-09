@@ -68,6 +68,14 @@ func Build(opts Options) (*Summary, error) {
 	}
 
 	manifest := opts.Archive.Manifest
+	archiveFP := opts.Archive.Fingerprint()
+	if !opts.Refresh {
+		if cachedSummary, ok := loadMatchingModelCache(outDir, archiveFP, manifest.CommitHash, cacheMode, opts.Cache, hasCache); ok {
+			return cachedSummary, nil
+		}
+	}
+	_ = os.Remove(filepath.Join(outDir, modelCacheMarkerName))
+
 	flatTOC := schema.FlattenTOC(manifest.TOC)
 	idToSlug := schema.BuildIDToSlugMap(manifest.TOC)
 
@@ -122,6 +130,23 @@ func Build(opts Options) (*Summary, error) {
 			summary.MissingCitations = append(summary.MissingCitations, p)
 		}
 		sort.Strings(summary.MissingCitations)
+	}
+
+	if archiveFP != "" {
+		var missingCited []string
+		if hasCache && opts.Cache != nil {
+			missingCited = opts.Cache.MissingCited
+		}
+		if markerBytes, err := json.Marshal(modelCacheMarker{
+			ArchiveFingerprint: archiveFP,
+			CommitHash:         manifest.CommitHash,
+			CacheMode:          string(cacheMode),
+			CachedFileCount:    expectedCodeFileCount(opts.Cache, cacheMode),
+			MissingCited:       missingCited,
+			Summary:            *summary,
+		}); err == nil {
+			_ = os.WriteFile(filepath.Join(outDir, modelCacheMarkerName), markerBytes, 0o644)
+		}
 	}
 
 	return summary, nil
@@ -546,7 +571,82 @@ func safeFence(content string) string {
 	return strings.Repeat("`", fenceLen)
 }
 
-const codeCacheMarkerName = ".dw-code-cache.json"
+const (
+	codeCacheMarkerName  = ".dw-code-cache.json"
+	modelCacheMarkerName = ".dw-model-cache.json"
+)
+
+type modelCacheMarker struct {
+	ArchiveFingerprint string   `json:"archive_fingerprint"`
+	CommitHash         string   `json:"commit_hash"`
+	CacheMode          string   `json:"cache_mode"`
+	CachedFileCount    int      `json:"cached_file_count"`
+	MissingCited       []string `json:"missing_cited,omitempty"`
+	Summary            Summary  `json:"summary"`
+}
+
+func expectedCodeFileCount(cache *codecache.Result, mode codecache.Mode) int {
+	if cache == nil {
+		return 0
+	}
+	if mode == codecache.ModeCited {
+		return len(cache.CitedFiles)
+	}
+	if mode == codecache.ModeFull {
+		return len(cache.AllFiles)
+	}
+	return 0
+}
+
+func stringSlicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func loadMatchingModelCache(outDir, archiveFP, commitHash string, mode codecache.Mode, cache *codecache.Result, hasCache bool) (*Summary, bool) {
+	if archiveFP == "" {
+		return nil, false
+	}
+	raw, err := os.ReadFile(filepath.Join(outDir, modelCacheMarkerName))
+	if err != nil {
+		return nil, false
+	}
+	var m modelCacheMarker
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, false
+	}
+	if m.ArchiveFingerprint != archiveFP || m.CommitHash != commitHash || m.CacheMode != string(mode) {
+		return nil, false
+	}
+	if m.CachedFileCount != expectedCodeFileCount(cache, mode) {
+		return nil, false
+	}
+	var missingCited []string
+	if hasCache && cache != nil {
+		missingCited = cache.MissingCited
+	}
+	if !stringSlicesEqual(m.MissingCited, missingCited) {
+		return nil, false
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "llms.txt")); err != nil {
+		return nil, false
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "llms-full.txt")); err != nil {
+		return nil, false
+	}
+	if hasCache && !codeCacheMarkerMatches(outDir, cache.CommitHash, mode, expectedCodeFileCount(cache, mode)) {
+		return nil, false
+	}
+	sum := m.Summary
+	return &sum, true
+}
 
 type codeCacheMarker struct {
 	CommitHash string `json:"commit_hash"`

@@ -462,3 +462,34 @@ func TestBuildSkipsCodeCopyWhenCommitMarkerMatches(t *testing.T) {
 		t.Fatalf("expected Refresh=true to recopy code/, got %q", got)
 	}
 }
+
+func TestBuildSkipsModelRewriteWhenArchiveUnchanged(t *testing.T) {
+	archive := sampleArchive()
+	outDir := t.TempDir()
+	sum1, err := Build(Options{Archive: archive, OutDir: outDir})
+	if err != nil {
+		t.Fatalf("initial Build failed: %v", err)
+	}
+
+	// Mutate llms.txt to verify an unchanged incremental rebuild skips rewriting model outputs.
+	llmsPath := filepath.Join(outDir, "llms.txt")
+	mustWrite(t, llmsPath, "sentinel")
+	sum2, err := Build(Options{Archive: archive, OutDir: outDir})
+	if err != nil {
+		t.Fatalf("incremental Build failed: %v", err)
+	}
+	if got := mustRead(t, llmsPath); got != "sentinel" {
+		t.Fatalf("expected unchanged Build to skip rewriting llms.txt, got %q", got)
+	}
+	if sum2.ArticleCount != sum1.ArticleCount || sum2.SnippetCount != sum1.SnippetCount {
+		t.Fatalf("cached summary mismatch: got %+v, want %+v", sum2, sum1)
+	}
+
+	// Refresh=true must force a full rebuild.
+	if _, err := Build(Options{Archive: archive, OutDir: outDir, Refresh: true}); err != nil {
+		t.Fatalf("refresh Build failed: %v", err)
+	}
+	if got := mustRead(t, llmsPath); got == "sentinel" || !strings.Contains(got, archive.Manifest.Title) {
+		t.Fatalf("expected Refresh=true to rewrite llms.txt, got %q", got)
+	}
+}

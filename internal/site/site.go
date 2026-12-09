@@ -11,7 +11,9 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"unicode"
 
 	"deepwiki-site/internal/citation"
@@ -35,6 +37,42 @@ type Options struct {
 	OutDir     string
 	BasePath   string
 	LibraryURL string
+	Refresh    bool
+}
+
+const siteCacheMarkerName = ".dw-site-cache.json"
+
+type siteCacheMarker struct {
+	ArchiveFingerprint string `json:"archive_fingerprint"`
+	CommitHash         string `json:"commit_hash"`
+	CacheMode          string `json:"cache_mode"`
+	CachedFileCount    int    `json:"cached_file_count"`
+	MissingCitedCount  int    `json:"missing_cited_count"`
+	BasePath           string `json:"base_path"`
+	LibraryURL         string `json:"library_url"`
+}
+
+func siteCacheMatches(outDir string, want siteCacheMarker) bool {
+	if want.ArchiveFingerprint == "" {
+		return false
+	}
+	raw, err := os.ReadFile(filepath.Join(outDir, siteCacheMarkerName))
+	if err != nil {
+		return false
+	}
+	var got siteCacheMarker
+	if err := json.Unmarshal(raw, &got); err != nil {
+		return false
+	}
+	if got != want {
+		return false
+	}
+	for _, rel := range []string{"index.html", "search-index.json", filepath.Join("code", "index.html"), filepath.Join("code-data", "index.json")} {
+		if _, err := os.Stat(filepath.Join(outDir, rel)); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 type searchEntry struct {
@@ -87,6 +125,29 @@ func Build(opts Options) error {
 		return fmt.Errorf("site: create output dir: %w", err)
 	}
 
+	hasCodeCache := opts.Cache != nil && opts.Cache.Mode != "" && opts.Cache.Mode != codecache.ModeNone
+	cacheMode := string(codecache.ModeNone)
+	cachedFileCount := 0
+	var missingCited []string
+	if hasCodeCache {
+		cacheMode = string(opts.Cache.Mode)
+		cachedFileCount = len(opts.Cache.AllFiles)
+		missingCited = opts.Cache.MissingCited
+	}
+	marker := siteCacheMarker{
+		ArchiveFingerprint: opts.Archive.Fingerprint(),
+		CommitHash:         manifest.CommitHash,
+		CacheMode:          cacheMode,
+		CachedFileCount:    cachedFileCount,
+		MissingCitedCount:  len(missingCited),
+		BasePath:           basePath,
+		LibraryURL:         opts.LibraryURL,
+	}
+	if !opts.Refresh && siteCacheMatches(opts.OutDir, marker) {
+		return nil
+	}
+	_ = os.Remove(filepath.Join(opts.OutDir, siteCacheMarkerName))
+
 	chromaCSS, err := generateChromaCSS()
 	if err != nil {
 		return fmt.Errorf("site: generate chroma css: %w", err)
@@ -98,7 +159,6 @@ func Build(opts Options) error {
 		return fmt.Errorf("site: write archive assets: %w", err)
 	}
 
-	hasCodeCache := opts.Cache != nil && opts.Cache.Mode != "" && opts.Cache.Mode != codecache.ModeNone
 	codeButtonText := "Code"
 	if hasCodeCache {
 		codeButtonText = "Code cached"
@@ -125,68 +185,115 @@ func Build(opts Options) error {
 		return fmt.Errorf("site: write root index.html: %w", err)
 	}
 
-	// Render every article and collect search index entries.
-	searchEntries := make([]searchEntry, 0, len(flatTOC))
-	for idx, node := range flatTOC {
-		rawMD := opts.Archive.Articles[node.Slug]
-		bodyMD, sourcesMD := citation.ExtractRelevantSourceFiles(rawMD)
-		renderedHTML, headings, plainText, err := renderArticleMarkdown(bodyMD, basePath, idToSlug, slugSet)
-		if err != nil {
-			return fmt.Errorf("site: render article %s: %w", node.Slug, err)
-		}
-		var sourcesHTML string
-		if sourcesMD != "" {
-			sourcesHTML, _, _, err = renderArticleMarkdown(sourcesMD, basePath, idToSlug, slugSet)
-			if err != nil {
-				return fmt.Errorf("site: render article sources %s: %w", node.Slug, err)
+	// Render every article in parallel and collect search index entries in TOC order.
+	if err := os.MkdirAll(filepath.Join(opts.OutDir, "wiki"), 0o755); err != nil {
+		return fmt.Errorf("site: create wiki dir: %w", err)
+	}
+	searchEntries := make([]searchEntry, len(flatTOC))
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > len(flatTOC) {
+		workers = len(flatTOC)
+	}
+	jobCh := make(chan int, len(flatTOC))
+	for idx := range flatTOC {
+		jobCh <- idx
+	}
+	close(jobCh)
+
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+	)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobCh {
+				node := flatTOC[idx]
+				rawMD := opts.Archive.Articles[node.Slug]
+				bodyMD, sourcesMD := citation.ExtractRelevantSourceFiles(rawMD)
+				renderedHTML, headings, plainText, err := renderArticleMarkdown(bodyMD, basePath, idToSlug, slugSet)
+				if err != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = fmt.Errorf("site: render article %s: %w", node.Slug, err)
+					}
+					errMu.Unlock()
+					return
+				}
+				var sourcesHTML string
+				if sourcesMD != "" {
+					sourcesHTML, _, _, err = renderArticleMarkdown(sourcesMD, basePath, idToSlug, slugSet)
+					if err != nil {
+						errMu.Lock()
+						if firstErr == nil {
+							firstErr = fmt.Errorf("site: render article sources %s: %w", node.Slug, err)
+						}
+						errMu.Unlock()
+						return
+					}
+				}
+
+				data := articlePageData{
+					pageBaseData: pageBaseData{
+						SiteTitle:      manifest.Title,
+						PageTitle:      node.Title,
+						Owner:          manifest.Owner,
+						Repo:           manifest.Repo,
+						CommitHash:     manifest.CommitHash,
+						ShortCommit:    shortCommit,
+						GitHubURL:      manifest.GitHubURL,
+						DeepWikiURL:    manifest.DeepWikiURL,
+						BasePath:       basePath,
+						LibraryURL:     opts.LibraryURL,
+						FirstURL:       firstURL,
+						CodeURL:        codeURL,
+						HasCodeCache:   hasCodeCache,
+						CodeButtonText: codeButtonText,
+						TOC:            buildTOCTree(manifest.TOC, basePath, node.Slug),
+					},
+					ArticleTitle: node.Title,
+					ArticleSlug:  node.Slug,
+					ContentHTML:  template.HTML(renderedHTML),
+					SourcesHTML:  template.HTML(sourcesHTML),
+					Headings:     headings,
+				}
+				if idx > 0 {
+					data.PrevTitle = flatTOC[idx-1].Title
+					data.PrevURL = basePath + "/wiki/" + flatTOC[idx-1].Slug + "/"
+				}
+				if idx+1 < len(flatTOC) {
+					data.NextTitle = flatTOC[idx+1].Title
+					data.NextURL = basePath + "/wiki/" + flatTOC[idx+1].Slug + "/"
+				}
+
+				articlePath := filepath.Join(opts.OutDir, "wiki", node.Slug, "index.html")
+				if err := renderToFile(articlePath, articleTmpl, data); err != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = fmt.Errorf("site: write article %s: %w", node.Slug, err)
+					}
+					errMu.Unlock()
+					return
+				}
+
+				searchEntries[idx] = searchEntry{
+					Slug:  node.Slug,
+					ID:    node.ID,
+					Title: node.Title,
+					URL:   basePath + "/wiki/" + node.Slug + "/",
+					Text:  plainText,
+				}
 			}
-		}
-
-		data := articlePageData{
-			pageBaseData: pageBaseData{
-				SiteTitle:      manifest.Title,
-				PageTitle:      node.Title,
-				Owner:          manifest.Owner,
-				Repo:           manifest.Repo,
-				CommitHash:     manifest.CommitHash,
-				ShortCommit:    shortCommit,
-				GitHubURL:      manifest.GitHubURL,
-				DeepWikiURL:    manifest.DeepWikiURL,
-				BasePath:       basePath,
-				LibraryURL:     opts.LibraryURL,
-				FirstURL:       firstURL,
-				CodeURL:        codeURL,
-				HasCodeCache:   hasCodeCache,
-				CodeButtonText: codeButtonText,
-				TOC:            buildTOCTree(manifest.TOC, basePath, node.Slug),
-			},
-			ArticleTitle: node.Title,
-			ArticleSlug:  node.Slug,
-			ContentHTML:  template.HTML(renderedHTML),
-			SourcesHTML:  template.HTML(sourcesHTML),
-			Headings:     headings,
-		}
-		if idx > 0 {
-			data.PrevTitle = flatTOC[idx-1].Title
-			data.PrevURL = basePath + "/wiki/" + flatTOC[idx-1].Slug + "/"
-		}
-		if idx+1 < len(flatTOC) {
-			data.NextTitle = flatTOC[idx+1].Title
-			data.NextURL = basePath + "/wiki/" + flatTOC[idx+1].Slug + "/"
-		}
-
-		articlePath := filepath.Join(opts.OutDir, "wiki", node.Slug, "index.html")
-		if err := renderToFile(articlePath, articleTmpl, data); err != nil {
-			return fmt.Errorf("site: write article %s: %w", node.Slug, err)
-		}
-
-		searchEntries = append(searchEntries, searchEntry{
-			Slug:  node.Slug,
-			ID:    node.ID,
-			Title: node.Title,
-			URL:   basePath + "/wiki/" + node.Slug + "/",
-			Text:  plainText,
-		})
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
 	}
 
 	// Write search-index.json
@@ -201,12 +308,6 @@ func Build(opts Options) error {
 		return fmt.Errorf("site: write code data: %w", err)
 	}
 
-	cacheMode := string(codecache.ModeNone)
-	var missingCited []string
-	if hasCodeCache {
-		cacheMode = string(opts.Cache.Mode)
-		missingCited = opts.Cache.MissingCited
-	}
 	codeData := codePageData{
 		pageBaseData: pageBaseData{
 			SiteTitle:      manifest.Title,
@@ -232,6 +333,12 @@ func Build(opts Options) error {
 	}
 	if err := renderToFile(filepath.Join(opts.OutDir, "code", "index.html"), codeTmpl, codeData); err != nil {
 		return fmt.Errorf("site: write code/index.html: %w", err)
+	}
+
+	if marker.ArchiveFingerprint != "" {
+		if markerBytes, err := json.Marshal(marker); err == nil {
+			_ = os.WriteFile(filepath.Join(opts.OutDir, siteCacheMarkerName), markerBytes, 0o644)
+		}
 	}
 
 	return nil

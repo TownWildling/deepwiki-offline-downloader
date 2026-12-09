@@ -334,6 +334,7 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 			OutDir:     targetDir,
 			BasePath:   wikiBasePath,
 			LibraryURL: libraryURL,
+			Refresh:    refresh,
 		}); err != nil {
 			return fmt.Errorf("build human site for %s: %w", archive.Manifest.Title, err)
 		}

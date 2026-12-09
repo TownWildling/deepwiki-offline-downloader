@@ -3,7 +3,6 @@ package citation
 import (
 	"fmt"
 	"path"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,24 +33,93 @@ type SnippetKey struct {
 	EndLine   int
 }
 
-var relevantSourcesRe = regexp.MustCompile(`(?is)\n?<details>\s*<summary>\s*Relevant source files\s*</summary>.*?</details>\s*`)
+func asciiToLower(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			if b.Len() == 0 {
+				b.Grow(len(s))
+				b.WriteString(s[:i])
+			}
+			b.WriteByte(c + ('a' - 'A'))
+		} else if b.Len() > 0 {
+			b.WriteByte(c)
+		}
+	}
+	if b.Len() == 0 {
+		return s
+	}
+	return b.String()
+}
 
 // ExtractRelevantSourceFiles removes any DeepWiki "Relevant source files" <details>
 // block from md and returns the cleaned markdown body alongside the extracted block(s).
 func ExtractRelevantSourceFiles(md string) (body string, sourcesBlock string) {
-	matches := relevantSourcesRe.FindAllString(md, -1)
-	if len(matches) == 0 {
+	lower := asciiToLower(md)
+	if !strings.Contains(lower, "relevant source files") || !strings.Contains(lower, "<details>") {
 		return md, ""
 	}
-	var extracted []string
-	for _, m := range matches {
-		extracted = append(extracted, strings.TrimSpace(m))
+
+	var (
+		cleaned   strings.Builder
+		extracted []string
+		pos       int
+	)
+	for pos < len(md) {
+		rel := strings.Index(lower[pos:], "<details>")
+		if rel == -1 {
+			break
+		}
+		detailsStart := pos + rel
+		closeRel := strings.Index(lower[detailsStart:], "</details>")
+		if closeRel == -1 {
+			break
+		}
+		detailsEnd := detailsStart + closeRel + len("</details>")
+
+		// Check if this <details> block has <summary>Relevant source files</summary>.
+		inner := lower[detailsStart+len("<details>") : detailsEnd-len("</details>")]
+		trimmedInner := strings.TrimLeft(inner, " \t\r\n")
+		if !strings.HasPrefix(trimmedInner, "<summary>") {
+			pos = detailsEnd
+			continue
+		}
+		afterSummary := trimmedInner[len("<summary>"):]
+		sumClose := strings.Index(afterSummary, "</summary>")
+		if sumClose == -1 || strings.TrimSpace(afterSummary[:sumClose]) != "relevant source files" {
+			pos = detailsEnd
+			continue
+		}
+
+		// Match leading optional newline and trailing whitespace like the previous regex.
+		matchStart := detailsStart
+		if matchStart > 0 && md[matchStart-1] == '\n' {
+			matchStart--
+		}
+		matchEnd := detailsEnd
+		for matchEnd < len(md) && (md[matchEnd] == ' ' || md[matchEnd] == '\t' || md[matchEnd] == '\r' || md[matchEnd] == '\n') {
+			matchEnd++
+		}
+
+		if len(extracted) == 0 {
+			cleaned.Grow(len(md))
+		}
+		cleaned.WriteString(md[pos:matchStart])
+		cleaned.WriteString("\n\n")
+		extracted = append(extracted, strings.TrimSpace(md[matchStart:matchEnd]))
+		pos = matchEnd
 	}
-	cleaned := relevantSourcesRe.ReplaceAllString(md, "\n\n")
-	for strings.Contains(cleaned, "\n\n\n") {
-		cleaned = strings.ReplaceAll(cleaned, "\n\n\n", "\n\n")
+
+	if len(extracted) == 0 {
+		return md, ""
 	}
-	return strings.TrimLeft(cleaned, "\n"), strings.Join(extracted, "\n\n")
+	cleaned.WriteString(md[pos:])
+	body = cleaned.String()
+	for strings.Contains(body, "\n\n\n") {
+		body = strings.ReplaceAll(body, "\n\n\n", "\n\n")
+	}
+	return strings.TrimLeft(body, "\n"), strings.Join(extracted, "\n\n")
 }
 
 // ParseMarkdown extracts all code citations outside fenced code blocks and inline code spans.

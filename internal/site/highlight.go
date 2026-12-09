@@ -107,27 +107,116 @@ func highlightCodeBlock(code, lang string) (string, string) {
 	return buf.String(), langName
 }
 
-var lexerMatchCache sync.Map // map[string]chroma.Lexer
+var (
+	lexerIndexOnce sync.Once
+	lexerIndex     fastLexerIndex
+)
+
+type lexerCandidate struct {
+	lexer chroma.Lexer
+	prio  float32
+}
+
+type globCandidate struct {
+	pattern string
+	lexer   chroma.Lexer
+	prio    float32
+}
+
+type fastLexerIndex struct {
+	primaryExact map[string]lexerCandidate
+	primaryExt   map[string]lexerCandidate
+	primaryGlobs []globCandidate
+	aliasExact   map[string]lexerCandidate
+	aliasExt     map[string]lexerCandidate
+	aliasGlobs   []globCandidate
+}
+
+func initLexerIndex() {
+	lexerIndexOnce.Do(func() {
+		idx := fastLexerIndex{
+			primaryExact: make(map[string]lexerCandidate, 128),
+			primaryExt:   make(map[string]lexerCandidate, 512),
+			aliasExact:   make(map[string]lexerCandidate, 64),
+			aliasExt:     make(map[string]lexerCandidate, 128),
+		}
+		addPattern := func(pat string, l chroma.Lexer, prio float32, exactMap, extMap map[string]lexerCandidate, globs *[]globCandidate) {
+			lower := strings.ToLower(pat)
+			if strings.HasPrefix(lower, "*.") && !strings.ContainsAny(lower[2:], "*?[\\/") {
+				ext := lower[1:] // includes leading dot
+				if cur, ok := extMap[ext]; !ok || prio > cur.prio {
+					extMap[ext] = lexerCandidate{lexer: l, prio: prio}
+				}
+				return
+			}
+			if !strings.ContainsAny(lower, "*?[\\/") {
+				if cur, ok := exactMap[lower]; !ok || prio > cur.prio {
+					exactMap[lower] = lexerCandidate{lexer: l, prio: prio}
+				}
+				return
+			}
+			*globs = append(*globs, globCandidate{pattern: lower, lexer: l, prio: prio})
+		}
+		for _, rawLexer := range lexers.GlobalLexerRegistry.Lexers {
+			cfg := rawLexer.Config()
+			if cfg == nil {
+				continue
+			}
+			prio := cfg.Priority
+			if prio == 0 {
+				prio = 1
+			}
+			coalesced := chroma.Coalesce(rawLexer)
+			for _, pat := range cfg.Filenames {
+				addPattern(pat, coalesced, prio, idx.primaryExact, idx.primaryExt, &idx.primaryGlobs)
+			}
+			for _, pat := range cfg.AliasFilenames {
+				addPattern(pat, coalesced, prio, idx.aliasExact, idx.aliasExt, &idx.aliasGlobs)
+			}
+		}
+		lexerIndex = idx
+	})
+}
+
+func matchGlobCandidates(base string, globs []globCandidate) chroma.Lexer {
+	var best chroma.Lexer
+	var bestPrio float32 = -1
+	for _, g := range globs {
+		if g.prio <= bestPrio {
+			continue
+		}
+		if ok, _ := path.Match(g.pattern, base); ok {
+			best = g.lexer
+			bestPrio = g.prio
+		}
+	}
+	return best
+}
 
 func cachedMatchLexer(filePath string) chroma.Lexer {
-	base := path.Base(filePath)
-	ext := strings.ToLower(path.Ext(base))
-	key := "ext:" + ext
-	if ext == "" || strings.EqualFold(base, "CMakeLists.txt") || strings.EqualFold(base, "Makefile") || strings.EqualFold(base, "Dockerfile") {
-		key = "base:" + strings.ToLower(base)
+	initLexerIndex()
+	base := strings.ToLower(path.Base(filePath))
+	if c, ok := lexerIndex.primaryExact[base]; ok {
+		return c.lexer
 	}
-	if cached, ok := lexerMatchCache.Load(key); ok {
-		if l, _ := cached.(chroma.Lexer); l != nil {
-			return l
+	ext := path.Ext(base)
+	if ext != "" {
+		if c, ok := lexerIndex.primaryExt[ext]; ok {
+			return c.lexer
 		}
-		return nil
 	}
-	lexer := lexers.Match(filePath)
-	if lexer != nil {
-		lexer = chroma.Coalesce(lexer)
+	if l := matchGlobCandidates(base, lexerIndex.primaryGlobs); l != nil {
+		return l
 	}
-	lexerMatchCache.Store(key, lexer)
-	return lexer
+	if c, ok := lexerIndex.aliasExact[base]; ok {
+		return c.lexer
+	}
+	if ext != "" {
+		if c, ok := lexerIndex.aliasExt[ext]; ok {
+			return c.lexer
+		}
+	}
+	return matchGlobCandidates(base, lexerIndex.aliasGlobs)
 }
 
 // LanguageForPath returns the display language name for a file path using the

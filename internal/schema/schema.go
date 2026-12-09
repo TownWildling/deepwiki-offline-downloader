@@ -1,11 +1,15 @@
 package schema
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -55,6 +59,45 @@ type Archive struct {
 	Articles map[string]string // keyed by TocNode.Slug
 	Assets   map[string][]byte // keyed by archive-relative path (e.g. "assets/foo.png")
 	Diagrams map[string]string // keyed by archive-relative path (e.g. "diagrams/1-overview-1.mmd")
+}
+
+// Fingerprint returns a deterministic SHA-256 hex digest of the archive's
+// manifest, articles, and assets for incremental build caching.
+func (a *Archive) Fingerprint() string {
+	if a == nil {
+		return ""
+	}
+	h := sha256.New()
+	if rawManifest, err := json.Marshal(a.Manifest); err == nil {
+		_, _ = h.Write(rawManifest)
+	}
+	_, _ = h.Write([]byte{0})
+
+	articleKeys := make([]string, 0, len(a.Articles))
+	for k := range a.Articles {
+		articleKeys = append(articleKeys, k)
+	}
+	sort.Strings(articleKeys)
+	for _, k := range articleKeys {
+		_, _ = h.Write([]byte(k))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(a.Articles[k]))
+		_, _ = h.Write([]byte{0})
+	}
+
+	assetKeys := make([]string, 0, len(a.Assets))
+	for k := range a.Assets {
+		assetKeys = append(assetKeys, k)
+	}
+	sort.Strings(assetKeys)
+	for _, k := range assetKeys {
+		_, _ = h.Write([]byte(k))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write(a.Assets[k])
+		_, _ = h.Write([]byte{0})
+	}
+
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // ExpandPath expands a leading ~ or ~/ (or ~\) to the current user's home directory.
