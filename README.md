@@ -2,8 +2,8 @@
 
 Export [DeepWiki](https://deepwiki.com/) repositories as portable `.zip` archives, then build them into a self-contained offline website and an LLM-ready Markdown library.
 
-[[https://img.shields.io/badge/Install%20Userscript-%2300485B.svg?style=for-the-badge&logo=tampermonkey&logoColor=white]](https://raw.githubusercontent.com/TownWildling/deepwiki-offline-downloader/main/extractor/deepwiki-extractor.user.js)
-[[https://img.shields.io/badge/Download%20Release-%23181717.svg?style=for-the-badge&logo=github&logoColor=white]](https://github.com/TownWildling/deepwiki-offline-downloader/releases/latest)
+[![Install Userscript](https://img.shields.io/badge/Install%20Userscript-%2300485B.svg?style=for-the-badge&logo=tampermonkey&logoColor=white)](https://raw.githubusercontent.com/TownWildling/deepwiki-offline-downloader/main/extractor/deepwiki-extractor.user.js)
+[![Download Release](https://img.shields.io/badge/Download%20Release-%23181717.svg?style=for-the-badge&logo=github&logoColor=white)](https://github.com/TownWildling/deepwiki-offline-downloader/releases/latest)
 
 Two tools share one archive format:
 
