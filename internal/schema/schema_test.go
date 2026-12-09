@@ -2,6 +2,7 @@ package schema
 
 import (
 	"archive/zip"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -194,9 +195,9 @@ func TestLoadArchiveDirectory(t *testing.T) {
 	files := sampleArchiveFiles(t, m)
 	writeDirArchive(t, dir, files)
 
-	arch, err := LoadArchive(dir)
+	arch, err := LoadArchive(context.Background(), dir)
 	if err != nil {
-		t.Fatalf("LoadArchive(dir) error: %v", err)
+		t.Fatalf("LoadArchive(context.Background(), dir) error: %v", err)
 	}
 	assertArchiveLoaded(t, arch, m)
 }
@@ -206,9 +207,9 @@ func TestLoadArchiveZipAtRoot(t *testing.T) {
 	m := sampleManifest()
 	writeZipArchive(t, zipPath, "", sampleArchiveFiles(t, m))
 
-	arch, err := LoadArchive(zipPath)
+	arch, err := LoadArchive(context.Background(), zipPath)
 	if err != nil {
-		t.Fatalf("LoadArchive(zip root) error: %v", err)
+		t.Fatalf("LoadArchive(context.Background(), zip root) error: %v", err)
 	}
 	assertArchiveLoaded(t, arch, m)
 }
@@ -219,9 +220,9 @@ func TestLoadArchiveZipWithWrapperDir(t *testing.T) {
 	files := sampleArchiveFiles(t, m)
 	writeZipArchive(t, zipPath, "awesome-archive/", files)
 
-	arch, err := LoadArchive(zipPath)
+	arch, err := LoadArchive(context.Background(), zipPath)
 	if err != nil {
-		t.Fatalf("LoadArchive(zip wrapper) error: %v", err)
+		t.Fatalf("LoadArchive(context.Background(), zip wrapper) error: %v", err)
 	}
 	assertArchiveLoaded(t, arch, m)
 }
@@ -330,7 +331,7 @@ func TestLoadArchiveValidationErrors(t *testing.T) {
 			dir := t.TempDir()
 			writeDirArchive(t, dir, files)
 
-			_, err = LoadArchive(dir)
+			_, err = LoadArchive(context.Background(), dir)
 			if err == nil {
 				t.Fatalf("expected error containing %q, got nil", tc.errSub)
 			}
@@ -380,7 +381,7 @@ func TestLoadArchiveSanitizesUnsafeSlugs(t *testing.T) {
 	zipPath := filepath.Join(t.TempDir(), "unsafe-slugs.zip")
 	writeZipArchive(t, zipPath, "", files)
 
-	arch, err := LoadArchive(zipPath)
+	arch, err := LoadArchive(context.Background(), zipPath)
 	if err != nil {
 		t.Fatalf("LoadArchive error: %v", err)
 	}

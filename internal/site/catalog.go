@@ -1,6 +1,7 @@
 package site
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"html/template"
@@ -62,7 +63,10 @@ func WriteSiteMeta(wikiDir string, meta SiteMeta) error {
 
 // BuildCatalog scans OutDir for built wikis (<owner>/<repo>/site-meta.json)
 // and writes root index.html, llms.txt, and catalog assets.
-func BuildCatalog(opts CatalogOptions) ([]SiteMeta, error) {
+func BuildCatalog(ctx context.Context, opts CatalogOptions) ([]SiteMeta, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(opts.OutDir) == "" {
 		return nil, fmt.Errorf("site: catalog out_dir is required")
 	}
@@ -70,11 +74,14 @@ func BuildCatalog(opts CatalogOptions) ([]SiteMeta, error) {
 		return nil, fmt.Errorf("site: create catalog out_dir: %w", err)
 	}
 
-	metas, err := scanSiteMetas(opts.OutDir)
+	metas, err := scanSiteMetas(ctx, opts.OutDir)
 	if err != nil {
 		return nil, err
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := writeCatalogAssets(opts.OutDir); err != nil {
 		return nil, fmt.Errorf("site: write catalog assets: %w", err)
 	}
@@ -96,6 +103,9 @@ func BuildCatalog(opts CatalogOptions) ([]SiteMeta, error) {
 		})
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := renderToFile(filepath.Join(opts.OutDir, "index.html"), catalogTmpl, catalogPageData{
 		BasePath: basePath,
 		Entries:  entries,
@@ -103,6 +113,9 @@ func BuildCatalog(opts CatalogOptions) ([]SiteMeta, error) {
 		return nil, fmt.Errorf("site: write catalog index.html: %w", err)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := writeCatalogLLMsTxt(opts.OutDir, metas); err != nil {
 		return nil, fmt.Errorf("site: write catalog llms.txt: %w", err)
 	}
@@ -110,7 +123,7 @@ func BuildCatalog(opts CatalogOptions) ([]SiteMeta, error) {
 	return metas, nil
 }
 
-func scanSiteMetas(outDir string) ([]SiteMeta, error) {
+func scanSiteMetas(ctx context.Context, outDir string) ([]SiteMeta, error) {
 	ownerEntries, err := os.ReadDir(outDir)
 	if err != nil {
 		return nil, fmt.Errorf("site: read catalog dir: %w", err)
@@ -118,6 +131,9 @@ func scanSiteMetas(outDir string) ([]SiteMeta, error) {
 
 	var metas []SiteMeta
 	for _, oe := range ownerEntries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if !oe.IsDir() || strings.HasPrefix(oe.Name(), ".") || oe.Name() == "assets" {
 			continue
 		}

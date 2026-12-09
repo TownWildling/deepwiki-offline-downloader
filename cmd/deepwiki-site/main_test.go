@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -142,10 +143,16 @@ func TestHelpFlags(t *testing.T) {
 	cases := [][]string{
 		{"-h"},
 		{"--help"},
+		{"help"},
+		{"help", "build"},
+		{"help", "serve"},
+		{"help", "clear-cache"},
 		{"build", "-h"},
 		{"build", "--help"},
 		{"serve", "-h"},
 		{"serve", "--help"},
+		{"clear-cache", "-h"},
+		{"clear-cache", "--help"},
 	}
 	for _, args := range cases {
 		var out, errBuf bytes.Buffer
@@ -154,6 +161,9 @@ func TestHelpFlags(t *testing.T) {
 		}
 		if !strings.Contains(out.String(), "Usage:") {
 			t.Fatalf("run(%v) missing Usage header: %s", args, out.String())
+		}
+		if errBuf.Len() != 0 {
+			t.Fatalf("run(%v) unexpected stderr: %q", args, errBuf.String())
 		}
 	}
 }
@@ -320,5 +330,265 @@ func TestClearCacheCommand(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "already empty") {
 		t.Fatalf("unexpected empty clear-cache output: %s", out.String())
+	}
+}
+
+func TestUnknownCommandExit2AndSingleError(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	err := run(context.Background(), []string{"frobnicate"}, &out, &errBuf)
+	if exitCode(err) != 2 {
+		t.Fatalf("exitCode = %d, want 2 (err=%v)", exitCode(err), err)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("expected empty stdout, got %q", out.String())
+	}
+	stderrStr := errBuf.String()
+	if strings.Count(stderrStr, "frobnicate") != 1 {
+		t.Fatalf("expected command name once in stderr, got %q", stderrStr)
+	}
+	lines := strings.Split(strings.TrimSuffix(stderrStr, "\n"), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 stderr lines, got %d: %q", len(lines), stderrStr)
+	}
+	if !strings.Contains(stderrStr, `Run "deepwiki-site --help".`) {
+		t.Fatalf("expected root help hint, got %q", stderrStr)
+	}
+}
+
+func TestUnknownFlagPreservesTypedSpelling(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"build", "--version"}, "--version"},
+		{[]string{"build", "--nope"}, "--nope"},
+	} {
+		var out, errBuf bytes.Buffer
+		err := run(context.Background(), tc.args, &out, &errBuf)
+		if exitCode(err) != 2 {
+			t.Fatalf("run(%v) exitCode = %d, want 2", tc.args, exitCode(err))
+		}
+		if out.Len() != 0 {
+			t.Fatalf("run(%v) expected empty stdout, got %q", tc.args, out.String())
+		}
+		stderrStr := errBuf.String()
+		if !strings.Contains(stderrStr, tc.want) {
+			t.Fatalf("run(%v) stderr = %q, want %q", tc.args, stderrStr, tc.want)
+		}
+		if strings.Contains(stderrStr, "Usage:") {
+			t.Fatalf("run(%v) stderr must not print Usage, got %q", tc.args, stderrStr)
+		}
+		if !strings.Contains(stderrStr, `Run "deepwiki-site build --help".`) {
+			t.Fatalf("run(%v) stderr missing help hint: %q", tc.args, stderrStr)
+		}
+	}
+}
+
+func TestSingleDashLongFlagRejected(t *testing.T) {
+	tmp := t.TempDir()
+	dest := filepath.Join(tmp, "mydest")
+	var out, errBuf bytes.Buffer
+	err := run(context.Background(), []string{"build", "-output", dest}, &out, &errBuf)
+	if exitCode(err) != 2 {
+		t.Fatalf("exitCode = %d, want 2 (err=%v)", exitCode(err), err)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("expected empty stdout, got %q", out.String())
+	}
+	if _, statErr := os.Stat(dest); !os.IsNotExist(statErr) {
+		t.Fatalf("expected %q not to be created", dest)
+	}
+}
+
+func TestDoubleDashEndsFlagParsing(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	err := run(context.Background(), []string{"build", "--", "--help"}, &out, &errBuf)
+	if exitCode(err) != 1 {
+		t.Fatalf("exitCode = %d, want 1 (err=%v)", exitCode(err), err)
+	}
+	if strings.Contains(out.String(), "Usage:") {
+		t.Fatalf("stdout must not contain Usage:, got %q", out.String())
+	}
+	if !strings.Contains(errBuf.String(), "--help") {
+		t.Fatalf("stderr = %q, want missing path --help", errBuf.String())
+	}
+}
+
+func TestCanceledContextDuringBuild(t *testing.T) {
+	tmp := t.TempDir()
+	archDir := createSampleArchiveDir(t, tmp, "acme", "demo", "https://github.com/acme/demo", "abc1234567890")
+	outDir := filepath.Join(tmp, "out")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	var out, errBuf bytes.Buffer
+	err := run(ctx, []string{"build", archDir, "-o", outDir}, &out, &errBuf)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if exitCode(err) != 130 {
+		t.Fatalf("exitCode = %d, want 130", exitCode(err))
+	}
+	if errBuf.String() != "interrupted\n" {
+		t.Fatalf("stderr = %q, want %q", errBuf.String(), "interrupted\n")
+	}
+	if strings.Contains(out.String(), "Updated library catalog") {
+		t.Fatalf("stdout must not claim catalog updated after cancel: %q", out.String())
+	}
+}
+
+func TestHelpDefaultsAndHiddenDevFlags(t *testing.T) {
+	for _, cmd := range []string{"build", "serve"} {
+		var out, errBuf bytes.Buffer
+		if err := run(context.Background(), []string{cmd, "--help"}, &out, &errBuf); err != nil {
+			t.Fatalf("%s --help failed: %v", cmd, err)
+		}
+		for _, want := range []string{"./dist", "127.0.0.1", "8000"} {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("%s --help missing %q", cmd, want)
+			}
+		}
+		if cmd == "build" && (strings.Contains(out.String(), "cpuprofile") || strings.Contains(out.String(), "memprofile")) {
+			t.Errorf("build --help must not list developer profile flags")
+		}
+	}
+}
+
+func TestClearCacheHelpShowsDefaultPath(t *testing.T) {
+	wantRoot, err := defaultCacheRoot()
+	if err != nil {
+		t.Skipf("defaultCacheRoot unavailable: %v", err)
+	}
+	var out, errBuf bytes.Buffer
+	if err := run(context.Background(), []string{"clear-cache", "--help"}, &out, &errBuf); err != nil {
+		t.Fatalf("clear-cache --help failed: %v", err)
+	}
+	if !strings.Contains(out.String(), wantRoot) {
+		t.Fatalf("clear-cache --help missing default cache path %q:\n%s", wantRoot, out.String())
+	}
+}
+
+func TestHelpUnknownAndExtraArgs(t *testing.T) {
+	for _, args := range [][]string{
+		{"help", "unknown"},
+		{"help", "build", "extra"},
+	} {
+		var out, errBuf bytes.Buffer
+		err := run(context.Background(), args, &out, &errBuf)
+		if exitCode(err) != 2 {
+			t.Fatalf("run(%v) exitCode = %d, want 2", args, exitCode(err))
+		}
+		if out.Len() != 0 {
+			t.Fatalf("run(%v) expected empty stdout, got %q", args, out.String())
+		}
+	}
+}
+
+func TestVersionExtraArgsRejected(t *testing.T) {
+	for _, args := range [][]string{
+		{"--version", "extra"},
+		{"-v", "extra"},
+		{"version", "extra"},
+	} {
+		var out, errBuf bytes.Buffer
+		err := run(context.Background(), args, &out, &errBuf)
+		if exitCode(err) != 2 {
+			t.Fatalf("run(%v) exitCode = %d, want 2", args, exitCode(err))
+		}
+		if out.Len() != 0 {
+			t.Fatalf("run(%v) expected empty stdout, got %q", args, out.String())
+		}
+	}
+}
+
+func TestHelpFlagIgnoresTrailingArgs(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	if err := run(context.Background(), []string{"build", "-h", "--single"}, &out, &errBuf); err != nil {
+		t.Fatalf("build -h --single failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "Usage:") {
+		t.Fatalf("expected Usage: on stdout, got %q", out.String())
+	}
+	if errBuf.Len() != 0 {
+		t.Fatalf("expected empty stderr, got %q", errBuf.String())
+	}
+}
+
+func TestPartialLibraryFailureOnSecondArchive(t *testing.T) {
+	tmp := t.TempDir()
+	goodZip := createSampleArchiveZip(t, filepath.Join(tmp, "good.zip"), "acme", "demo", "https://github.com/acme/demo", "abc1234567890")
+	badZip := filepath.Join(tmp, "bad.zip")
+	if err := os.WriteFile(badZip, []byte("not a zip"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outDir := filepath.Join(tmp, "dist")
+
+	var out, errBuf bytes.Buffer
+	err := run(context.Background(), []string{"build", goodZip, badZip, "-o", outDir}, &out, &errBuf)
+	if exitCode(err) != 1 {
+		t.Fatalf("exitCode = %d, want 1 (err=%v)", exitCode(err), err)
+	}
+	if _, statErr := os.Stat(filepath.Join(outDir, "acme", "demo", "index.html")); statErr != nil {
+		t.Fatalf("expected first wiki to remain on disk: %v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(outDir, "index.html")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected no root catalog index.html on partial failure")
+	}
+	wantPartial := "Stopped after 1 of 2 archives. " + outDir + " has no library catalog. Run the command again after you fix this archive."
+	if !strings.Contains(errBuf.String(), wantPartial) {
+		t.Fatalf("stderr = %q, want %q", errBuf.String(), wantPartial)
+	}
+	if strings.Contains(out.String(), "Updated library catalog") {
+		t.Fatalf("stdout must not contain Updated library catalog: %q", out.String())
+	}
+
+	// First archive failing must not print the partial library line.
+	out.Reset()
+	errBuf.Reset()
+	err = run(context.Background(), []string{"build", badZip, goodZip, "-o", filepath.Join(tmp, "dist2")}, &out, &errBuf)
+	if exitCode(err) != 1 {
+		t.Fatalf("first-archive fail exitCode = %d, want 1", exitCode(err))
+	}
+	if strings.Contains(errBuf.String(), "Stopped after") {
+		t.Fatalf("first-archive failure must not print partial line: %q", errBuf.String())
+	}
+}
+
+func TestPartialLibraryFailureWithExistingCatalog(t *testing.T) {
+	tmp := t.TempDir()
+	goodZip := createSampleArchiveZip(t, filepath.Join(tmp, "good.zip"), "acme", "demo", "https://github.com/acme/demo", "abc1234567890")
+	badZip := filepath.Join(tmp, "bad.zip")
+	if err := os.WriteFile(badZip, []byte("not a zip"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outDir := filepath.Join(tmp, "dist")
+
+	var out, errBuf bytes.Buffer
+	if err := run(context.Background(), []string{"build", goodZip, "-o", outDir}, &out, &errBuf); err != nil {
+		t.Fatalf("initial build failed: %v\nstderr: %s", err, errBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "index.html")); err != nil {
+		t.Fatalf("expected initial catalog index.html: %v", err)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	err := run(context.Background(), []string{"build", goodZip, badZip, "-o", outDir}, &out, &errBuf)
+	if exitCode(err) != 1 {
+		t.Fatalf("exitCode = %d, want 1 (err=%v)", exitCode(err), err)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "index.html")); err != nil {
+		t.Fatalf("expected previous catalog index.html to remain: %v", err)
+	}
+	wantPartial := "Stopped after 1 of 2 archives. The library catalog in " + outDir + " was not updated. Run the command again after you fix this archive."
+	if !strings.Contains(errBuf.String(), wantPartial) {
+		t.Fatalf("stderr = %q, want %q", errBuf.String(), wantPartial)
+	}
+	if strings.Contains(errBuf.String(), "has no library catalog") {
+		t.Fatalf("stderr must not claim catalog is absent when one exists: %q", errBuf.String())
+	}
+	if strings.Contains(out.String(), "Updated library catalog") {
+		t.Fatalf("stdout must not contain Updated library catalog: %q", out.String())
 	}
 }

@@ -1,7 +1,9 @@
 package site
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -139,7 +141,7 @@ func TestBuildWithCachedCode(t *testing.T) {
 	archive := makeTestArchive()
 	cache := makeTestCache(t)
 
-	if err := Build(Options{
+	if err := Build(context.Background(), Options{
 		Archive: archive,
 		Cache:   cache,
 		OutDir:  outDir,
@@ -337,7 +339,7 @@ func TestBuildWithoutCodeCache(t *testing.T) {
 	outDir := t.TempDir()
 	archive := makeTestArchive()
 
-	if err := Build(Options{
+	if err := Build(context.Background(), Options{
 		Archive: archive,
 		Cache:   nil,
 		OutDir:  outDir,
@@ -378,7 +380,7 @@ func TestBuildWithBasePath(t *testing.T) {
 	archive := makeTestArchive()
 	cache := makeTestCache(t)
 
-	if err := Build(Options{
+	if err := Build(context.Background(), Options{
 		Archive:  archive,
 		Cache:    cache,
 		OutDir:   outDir,
@@ -434,10 +436,10 @@ func TestNormalizeBasePath(t *testing.T) {
 }
 
 func TestBuildValidationErrors(t *testing.T) {
-	if err := Build(Options{OutDir: t.TempDir()}); err == nil {
+	if err := Build(context.Background(), Options{OutDir: t.TempDir()}); err == nil {
 		t.Errorf("expected error for nil Archive")
 	}
-	if err := Build(Options{Archive: makeTestArchive(), OutDir: ""}); err == nil {
+	if err := Build(context.Background(), Options{Archive: makeTestArchive(), OutDir: ""}); err == nil {
 		t.Errorf("expected error for empty OutDir")
 	}
 }
@@ -445,7 +447,7 @@ func TestBuildValidationErrors(t *testing.T) {
 func TestRelevantSourceFilesMovedToFooter(t *testing.T) {
 	outDir := t.TempDir()
 	archive := makeTestArchive()
-	if err := Build(Options{Archive: archive, OutDir: outDir}); err != nil {
+	if err := Build(context.Background(), Options{Archive: archive, OutDir: outDir}); err != nil {
 		t.Fatalf("Build failed: %v", err)
 	}
 	overviewHTML := readFileString(t, filepath.Join(outDir, "wiki", "1-overview", "index.html"))
@@ -463,7 +465,7 @@ func TestRelevantSourceFilesMovedToFooter(t *testing.T) {
 func TestBuildSkipsSiteRewriteWhenArchiveUnchanged(t *testing.T) {
 	outDir := t.TempDir()
 	archive := makeTestArchive()
-	if err := Build(Options{Archive: archive, OutDir: outDir}); err != nil {
+	if err := Build(context.Background(), Options{Archive: archive, OutDir: outDir}); err != nil {
 		t.Fatalf("initial Build failed: %v", err)
 	}
 
@@ -473,7 +475,7 @@ func TestBuildSkipsSiteRewriteWhenArchiveUnchanged(t *testing.T) {
 	}
 
 	// Unchanged archive and options should skip rewriting HTML.
-	if err := Build(Options{Archive: archive, OutDir: outDir}); err != nil {
+	if err := Build(context.Background(), Options{Archive: archive, OutDir: outDir}); err != nil {
 		t.Fatalf("incremental Build failed: %v", err)
 	}
 	if got := readFileString(t, articlePath); got != "sentinel" {
@@ -481,7 +483,7 @@ func TestBuildSkipsSiteRewriteWhenArchiveUnchanged(t *testing.T) {
 	}
 
 	// Changing BasePath must invalidate the cache.
-	if err := Build(Options{Archive: archive, OutDir: outDir, BasePath: "/docs"}); err != nil {
+	if err := Build(context.Background(), Options{Archive: archive, OutDir: outDir, BasePath: "/docs"}); err != nil {
 		t.Fatalf("BasePath Build failed: %v", err)
 	}
 	if got := readFileString(t, articlePath); !strings.Contains(got, `data-base-path="/docs"`) {
@@ -492,7 +494,7 @@ func TestBuildSkipsSiteRewriteWhenArchiveUnchanged(t *testing.T) {
 	if err := os.WriteFile(articlePath, []byte("sentinel"), 0o644); err != nil {
 		t.Fatalf("write sentinel 2: %v", err)
 	}
-	if err := Build(Options{Archive: archive, OutDir: outDir, BasePath: "/docs", Refresh: true}); err != nil {
+	if err := Build(context.Background(), Options{Archive: archive, OutDir: outDir, BasePath: "/docs", Refresh: true}); err != nil {
 		t.Fatalf("refresh Build failed: %v", err)
 	}
 	if got := readFileString(t, articlePath); got == "sentinel" {
@@ -513,5 +515,20 @@ func TestLanguageForPathFastIndex(t *testing.T) {
 		if got := LanguageForPath(path); got != want {
 			t.Errorf("LanguageForPath(%q) = %q, want %q", path, got, want)
 		}
+	}
+}
+
+func TestBuildRespectsCanceledContext(t *testing.T) {
+	outDir := t.TempDir()
+	archive := makeTestArchive()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := Build(ctx, Options{Archive: archive, OutDir: outDir})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Build(canceled) err = %v, want context.Canceled", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(outDir, siteCacheMarkerName)); !os.IsNotExist(statErr) {
+		t.Fatalf("expected no site cache marker after cancel")
 	}
 }

@@ -1,6 +1,8 @@
 package model
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -95,7 +97,7 @@ func TestBuildModeNone(t *testing.T) {
 	outDir := filepath.Join(t.TempDir(), "site output (v1)")
 	archive := sampleArchive()
 
-	sum, err := Build(Options{
+	sum, err := Build(context.Background(), Options{
 		Archive: archive,
 		Cache:   nil,
 		OutDir:  outDir,
@@ -211,7 +213,7 @@ func TestBuildModeCitedWithMissingFile(t *testing.T) {
 		MissingCited: []string{"lib/missing.dart"},
 	}
 
-	sum, err := Build(Options{
+	sum, err := Build(context.Background(), Options{
 		Archive: archive,
 		Cache:   cache,
 		OutDir:  outDir,
@@ -301,7 +303,7 @@ func TestBuildModeFull(t *testing.T) {
 		MissingCited: []string{"lib/missing.dart"},
 	}
 
-	sum, err := Build(Options{
+	sum, err := Build(context.Background(), Options{
 		Archive: archive,
 		Cache:   cache,
 		OutDir:  outDir,
@@ -376,7 +378,7 @@ func TestBuildSafeFenceAndValidation(t *testing.T) {
 		AllFiles:   []string{"docs/guide.md"},
 	}
 
-	if _, err := Build(Options{Archive: archive, Cache: cache, OutDir: outDir}); err != nil {
+	if _, err := Build(context.Background(), Options{Archive: archive, Cache: cache, OutDir: outDir}); err != nil {
 		t.Fatalf("Build failed: %v", err)
 	}
 	snip := mustRead(t, filepath.Join(outDir, "snippets", "docs", "guide.md", "L2-L4.md"))
@@ -384,10 +386,10 @@ func TestBuildSafeFenceAndValidation(t *testing.T) {
 		t.Errorf("expected 4-backtick fence for markdown containing triple backticks:\n%s", snip)
 	}
 
-	if _, err := Build(Options{Archive: nil, OutDir: outDir}); err == nil {
+	if _, err := Build(context.Background(), Options{Archive: nil, OutDir: outDir}); err == nil {
 		t.Errorf("expected error for nil archive")
 	}
-	if _, err := Build(Options{Archive: archive, OutDir: ""}); err == nil {
+	if _, err := Build(context.Background(), Options{Archive: archive, OutDir: ""}); err == nil {
 		t.Errorf("expected error for empty OutDir")
 	}
 }
@@ -411,7 +413,7 @@ func TestBuildStripsRelevantSourceFilesFromLLMOutput(t *testing.T) {
 			"1-intro": "# Intro\n\n<details>\n<summary>Relevant source files</summary>\n\n- [a.go](a.go)\n\n</details>\n\nBody text [a.go:1-2]().\n",
 		},
 	}
-	if _, err := Build(Options{Archive: archive, OutDir: outDir}); err != nil {
+	if _, err := Build(context.Background(), Options{Archive: archive, OutDir: outDir}); err != nil {
 		t.Fatalf("Build failed: %v", err)
 	}
 	md := mustRead(t, filepath.Join(outDir, "md", "1-intro.md"))
@@ -440,14 +442,14 @@ func TestBuildSkipsCodeCopyWhenCommitMarkerMatches(t *testing.T) {
 		AllFiles:   []string{"lib/app.dart", "lib/constants.dart"},
 	}
 	outDir := t.TempDir()
-	if _, err := Build(Options{Archive: archive, Cache: cache, OutDir: outDir}); err != nil {
+	if _, err := Build(context.Background(), Options{Archive: archive, Cache: cache, OutDir: outDir}); err != nil {
 		t.Fatalf("initial Build failed: %v", err)
 	}
 
 	// Mutate destination file to prove second Build with matching commit+mode skips recopy.
 	dstApp := filepath.Join(outDir, "code", "lib", "app.dart")
 	mustWrite(t, dstApp, "sentinel")
-	if _, err := Build(Options{Archive: archive, Cache: cache, OutDir: outDir}); err != nil {
+	if _, err := Build(context.Background(), Options{Archive: archive, Cache: cache, OutDir: outDir}); err != nil {
 		t.Fatalf("incremental Build failed: %v", err)
 	}
 	if got := mustRead(t, dstApp); got != "sentinel" {
@@ -455,7 +457,7 @@ func TestBuildSkipsCodeCopyWhenCommitMarkerMatches(t *testing.T) {
 	}
 
 	// Refresh=true must force recopy.
-	if _, err := Build(Options{Archive: archive, Cache: cache, OutDir: outDir, Refresh: true}); err != nil {
+	if _, err := Build(context.Background(), Options{Archive: archive, Cache: cache, OutDir: outDir, Refresh: true}); err != nil {
 		t.Fatalf("refresh Build failed: %v", err)
 	}
 	if got := mustRead(t, dstApp); !strings.Contains(got, "line1") {
@@ -466,7 +468,7 @@ func TestBuildSkipsCodeCopyWhenCommitMarkerMatches(t *testing.T) {
 func TestBuildSkipsModelRewriteWhenArchiveUnchanged(t *testing.T) {
 	archive := sampleArchive()
 	outDir := t.TempDir()
-	sum1, err := Build(Options{Archive: archive, OutDir: outDir})
+	sum1, err := Build(context.Background(), Options{Archive: archive, OutDir: outDir})
 	if err != nil {
 		t.Fatalf("initial Build failed: %v", err)
 	}
@@ -474,7 +476,7 @@ func TestBuildSkipsModelRewriteWhenArchiveUnchanged(t *testing.T) {
 	// Mutate llms.txt to verify an unchanged incremental rebuild skips rewriting model outputs.
 	llmsPath := filepath.Join(outDir, "llms.txt")
 	mustWrite(t, llmsPath, "sentinel")
-	sum2, err := Build(Options{Archive: archive, OutDir: outDir})
+	sum2, err := Build(context.Background(), Options{Archive: archive, OutDir: outDir})
 	if err != nil {
 		t.Fatalf("incremental Build failed: %v", err)
 	}
@@ -486,10 +488,25 @@ func TestBuildSkipsModelRewriteWhenArchiveUnchanged(t *testing.T) {
 	}
 
 	// Refresh=true must force a full rebuild.
-	if _, err := Build(Options{Archive: archive, OutDir: outDir, Refresh: true}); err != nil {
+	if _, err := Build(context.Background(), Options{Archive: archive, OutDir: outDir, Refresh: true}); err != nil {
 		t.Fatalf("refresh Build failed: %v", err)
 	}
 	if got := mustRead(t, llmsPath); got == "sentinel" || !strings.Contains(got, archive.Manifest.Title) {
 		t.Fatalf("expected Refresh=true to rewrite llms.txt, got %q", got)
+	}
+}
+
+func TestBuildRespectsCanceledContext(t *testing.T) {
+	outDir := t.TempDir()
+	archive := sampleArchive()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := Build(ctx, Options{Archive: archive, OutDir: outDir})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Build(canceled) err = %v, want context.Canceled", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(outDir, modelCacheMarkerName)); !os.IsNotExist(statErr) {
+		t.Fatalf("expected no model cache marker after cancel")
 	}
 }

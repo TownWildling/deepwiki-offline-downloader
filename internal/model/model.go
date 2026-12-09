@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,7 +37,10 @@ type Summary struct {
 }
 
 // Build generates the complete static model layer under opts.OutDir.
-func Build(opts Options) (*Summary, error) {
+func Build(ctx context.Context, opts Options) (*Summary, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if opts.Archive == nil {
 		return nil, errors.New("model: archive is nil")
 	}
@@ -99,29 +103,32 @@ func Build(opts Options) (*Summary, error) {
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := writeLLMsTxt(outDir, manifest, cacheMode, hasCache); err != nil {
 		return nil, err
 	}
 
-	snippets, err := writeArticlesAndFull(outDir, manifest, flatTOC, tocArticles, idToSlug, opts.Cache, hasCache)
+	snippets, err := writeArticlesAndFull(ctx, outDir, manifest, flatTOC, tocArticles, idToSlug, opts.Cache, hasCache)
 	if err != nil {
 		return nil, err
 	}
 
 	summary.SnippetCount = len(snippets)
-	if err := writeSnippets(outDir, manifest, snippets, opts.Cache, hasCache, missingSet); err != nil {
+	if err := writeSnippets(ctx, outDir, manifest, snippets, opts.Cache, hasCache, missingSet); err != nil {
 		return nil, err
 	}
 
 	if hasCache {
-		copied, err := copyCachedCodeAndIndex(outDir, opts.Cache, cacheMode, opts.Refresh)
+		copied, err := copyCachedCodeAndIndex(ctx, outDir, opts.Cache, cacheMode, opts.Refresh)
 		if err != nil {
 			return nil, err
 		}
 		summary.CachedFileCount = copied
 	}
 
-	if err := copyAssets(outDir, opts.Archive.Assets); err != nil {
+	if err := copyAssets(ctx, outDir, opts.Archive.Assets); err != nil {
 		return nil, err
 	}
 
@@ -131,6 +138,10 @@ func Build(opts Options) (*Summary, error) {
 			summary.MissingCitations = append(summary.MissingCitations, p)
 		}
 		sort.Strings(summary.MissingCitations)
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	if archiveFP != "" {
@@ -184,6 +195,7 @@ func writeTOCList(b *strings.Builder, nodes []schema.TocNode, depth int) {
 }
 
 func writeArticlesAndFull(
+	ctx context.Context,
 	outDir string,
 	manifest schema.Manifest,
 	flatTOC []schema.TocNode,
@@ -192,6 +204,9 @@ func writeArticlesAndFull(
 	cache *codecache.Result,
 	hasCache bool,
 ) ([]citation.SnippetKey, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	mdDir := filepath.Join(outDir, "md")
 	if err := os.MkdirAll(mdDir, 0o755); err != nil {
 		return nil, fmt.Errorf("model: create md directory: %w", err)
@@ -223,7 +238,24 @@ func writeArticlesAndFull(
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for idx := range jobCh {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				default:
+				}
+				var (
+					idx int
+					ok  bool
+				)
+				select {
+				case <-ctx.Done():
+					return
+				case idx, ok = <-jobCh:
+					if !ok {
+						return
+					}
+				}
 				node := flatTOC[idx]
 				raw := tocArticles[node.Slug]
 				rewrittenMD, rewrittenFull, snips := rewriteArticleDual(raw, idToSlug, cache, hasCache)
@@ -244,6 +276,9 @@ func writeArticlesAndFull(
 	wg.Wait()
 	if firstErr != nil {
 		return nil, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	totalFullLen := 512
@@ -453,6 +488,7 @@ func rewriteSectionLinksLine(line string, idToSlug map[string]string, articlePre
 }
 
 func writeSnippets(
+	ctx context.Context,
 	outDir string,
 	manifest schema.Manifest,
 	snippets []citation.SnippetKey,
@@ -460,6 +496,9 @@ func writeSnippets(
 	hasCache bool,
 	missingSet map[string]struct{},
 ) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if len(snippets) == 0 {
 		return nil
 	}
@@ -485,6 +524,9 @@ func writeSnippets(
 	}
 
 	for _, g := range groups {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := os.MkdirAll(g.dir, 0o755); err != nil {
 			return fmt.Errorf("model: create snippet dir %q: %w", g.path, err)
 		}
@@ -513,7 +555,24 @@ func writeSnippets(
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for g := range jobs {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				default:
+				}
+				var (
+					g  snippetGroup
+					ok bool
+				)
+				select {
+				case <-ctx.Done():
+					return
+				case g, ok = <-jobs:
+					if !ok {
+						return
+					}
+				}
 				var (
 					lines   []string
 					missing bool
@@ -541,6 +600,9 @@ func writeSnippets(
 				}
 
 				for _, s := range g.keys {
+					if ctx.Err() != nil {
+						return
+					}
 					var content string
 					switch {
 					case !hasCache:
@@ -564,7 +626,10 @@ func writeSnippets(
 		}()
 	}
 	wg.Wait()
-	return firstErr
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
 }
 
 func formatLineRange(start, end int) string {
@@ -824,7 +889,10 @@ func codeCacheMarkerMatches(outDir, commitHash string, mode codecache.Mode, file
 	return m.CommitHash == commitHash && m.Mode == string(mode) && m.FileCount == fileCount
 }
 
-func copyCachedCodeAndIndex(outDir string, cache *codecache.Result, mode codecache.Mode, refresh bool) (int, error) {
+func copyCachedCodeAndIndex(ctx context.Context, outDir string, cache *codecache.Result, mode codecache.Mode, refresh bool) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	var files []string
 	switch mode {
 	case codecache.ModeCited:
@@ -873,6 +941,9 @@ func copyCachedCodeAndIndex(outDir string, cache *codecache.Result, mode codecac
 		return 0, fmt.Errorf("model: create code dir: %w", err)
 	}
 	for d := range dirs {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return 0, fmt.Errorf("model: create code subdir %q: %w", d, err)
 		}
@@ -905,7 +976,24 @@ func copyCachedCodeAndIndex(outDir string, cache *codecache.Result, mode codecac
 				bufPtr := copyBufPool.Get().(*[]byte)
 				defer copyBufPool.Put(bufPtr)
 				buf := *bufPtr
-				for job := range jobCh {
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					default:
+					}
+					var (
+						job copyJob
+						ok  bool
+					)
+					select {
+					case <-ctx.Done():
+						return
+					case job, ok = <-jobCh:
+						if !ok {
+							return
+						}
+					}
 					if err := copyFileBuffered(job.src, job.dst, buf); err != nil {
 						errMu.Lock()
 						if firstErr == nil {
@@ -921,6 +1009,10 @@ func copyCachedCodeAndIndex(outDir string, cache *codecache.Result, mode codecac
 		if firstErr != nil {
 			return 0, firstErr
 		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
 
 	var idx strings.Builder
@@ -951,7 +1043,10 @@ func copyCachedCodeAndIndex(outDir string, cache *codecache.Result, mode codecac
 	return len(jobs), nil
 }
 
-func copyAssets(outDir string, assets map[string][]byte) error {
+func copyAssets(ctx context.Context, outDir string, assets map[string][]byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if len(assets) == 0 {
 		return nil
 	}
@@ -962,6 +1057,9 @@ func copyAssets(outDir string, assets map[string][]byte) error {
 	sort.Strings(keys)
 
 	for _, rel := range keys {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		cleaned, err := cleanRelPath(rel)
 		if err != nil {
 			return fmt.Errorf("model: invalid asset path %q: %w", rel, err)

@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -14,7 +13,6 @@ import (
 	"runtime/pprof"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 
 	"deepwiki-site/internal/citation"
@@ -27,40 +25,161 @@ import (
 
 const version = "0.3.3"
 
+type usageError struct {
+	msg     string
+	command string
+}
+
+func (e *usageError) Error() string {
+	return e.msg
+}
+
+type partialBuildError struct {
+	err        error
+	completed  int
+	total      int
+	outDir     string
+	hasCatalog bool
+}
+
+func (e *partialBuildError) Error() string {
+	return e.err.Error()
+}
+
+func (e *partialBuildError) Unwrap() error {
+	return e.err
+}
+
+func exitCode(err error) int {
+	if err == nil {
+		return 0
+	}
+	if errors.Is(err, context.Canceled) {
+		return 130
+	}
+	var ue *usageError
+	if errors.As(err, &ue) {
+		return 2
+	}
+	return 1
+}
+
+func printError(w io.Writer, err error) {
+	if err == nil {
+		return
+	}
+	if errors.Is(err, context.Canceled) {
+		fmt.Fprintln(w, "interrupted")
+		return
+	}
+	var ue *usageError
+	if errors.As(err, &ue) {
+		fmt.Fprintf(w, "error: %s\n", ue.msg)
+		if ue.command != "" {
+			fmt.Fprintf(w, "Run \"deepwiki-site %s --help\".\n", ue.command)
+		} else {
+			fmt.Fprintln(w, "Run \"deepwiki-site --help\".")
+		}
+		return
+	}
+	var pe *partialBuildError
+	if errors.As(err, &pe) {
+		fmt.Fprintf(w, "error: %v\n", pe.err)
+		if pe.hasCatalog {
+			fmt.Fprintf(w, "Stopped after %d of %d archives. The library catalog in %s was not updated. Run the command again after you fix this archive.\n",
+				pe.completed, pe.total, pe.outDir)
+		} else {
+			fmt.Fprintf(w, "Stopped after %d of %d archives. %s has no library catalog. Run the command again after you fix this archive.\n",
+				pe.completed, pe.total, pe.outDir)
+		}
+		return
+	}
+	fmt.Fprintf(w, "error: %v\n", err)
+}
+
+func notifySignalContext(parent context.Context) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(parent)
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, shutdownSignals()...)
+	done := make(chan struct{})
+	go func() {
+		defer signal.Stop(sigCh)
+		select {
+		case <-sigCh:
+			cancel()
+		case <-done:
+			return
+		}
+		select {
+		case <-sigCh:
+			os.Exit(130)
+		case <-done:
+			return
+		}
+	}()
+	stop := func() {
+		select {
+		case <-done:
+		default:
+			close(done)
+		}
+		cancel()
+	}
+	return ctx, stop
+}
+
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := notifySignalContext(context.Background())
 	defer stop()
 
 	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		os.Exit(exitCode(err))
 	}
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	err := runCommand(ctx, args, stdout, stderr)
+	if err != nil {
+		printError(stderr, err)
+	}
+	return err
+}
+
+func runCommand(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
 		printRootUsage(stdout)
 		return nil
 	}
 
 	switch args[0] {
-	case "-h", "--help", "help":
-		if len(args) > 1 {
-			switch args[1] {
-			case "build":
-				printBuildUsage(stdout)
-				return nil
-			case "serve":
-				printServeUsage(stdout)
-				return nil
-			case "clear-cache":
-				printClearCacheUsage(stdout)
-				return nil
-			}
-		}
+	case "-h", "--help":
 		printRootUsage(stdout)
 		return nil
+	case "help":
+		if len(args) == 1 {
+			printRootUsage(stdout)
+			return nil
+		}
+		if len(args) > 2 {
+			return &usageError{msg: fmt.Sprintf("help accepts at most one command, got %d arguments", len(args)-1)}
+		}
+		switch args[1] {
+		case "build":
+			printBuildUsage(stdout)
+			return nil
+		case "serve":
+			printServeUsage(stdout)
+			return nil
+		case "clear-cache":
+			printClearCacheUsage(stdout)
+			return nil
+		default:
+			return &usageError{msg: fmt.Sprintf("unknown command %q", args[1])}
+		}
 	case "-v", "--version", "version":
+		if len(args) > 1 {
+			return &usageError{msg: fmt.Sprintf("%s does not accept arguments", args[0])}
+		}
 		fmt.Fprintf(stdout, "deepwiki-site %s\n", version)
 		return nil
 	case "build":
@@ -70,27 +189,21 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	case "clear-cache":
 		return runClearCache(args[1:], stdout, stderr)
 	default:
-		fmt.Fprintf(stderr, "unknown command %q\n\n", args[0])
-		printRootUsage(stderr)
-		return fmt.Errorf("unknown command %q", args[0])
+		return &usageError{msg: fmt.Sprintf("unknown command %q", args[0])}
 	}
 }
 
 func printRootUsage(w io.Writer) {
-	fmt.Fprintf(w, `deepwiki-site %s — build and serve static sites from DeepWiki archives
-
-Usage:
-  deepwiki-site <command> [flags] [arguments]
+	fmt.Fprint(w, `Usage:
+  deepwiki-site <command> [arguments]
 
 Commands:
-  build [archive...]   Build one or more archives into a static library (default "./archives")
-  serve [directory]    Serve a built static site or library over local HTTP (default "./dist")
-  clear-cache          Remove cached repository clones created by --code / --full-code
+  build [archive...]   Build archives into a library (default "./archives")
+  serve [directory]    Serve a library (default "./dist")
+  clear-cache          Delete the code cache
   version              Print the version
   help [command]       Show help for a command
-
-Run "deepwiki-site <command> --help" for command flags.
-`, version)
+`)
 }
 
 func printBuildUsage(w io.Writer) {
@@ -114,8 +227,6 @@ Flags:
   --port <num>             Bind port when using --serve (default 8000)
   --no-open                Do not open the browser when using --serve
   -v, --verbose            Show git progress and list individual missing cited files
-  --cpuprofile <file>      Write a CPU profile to file
-  --memprofile <file>      Write a heap memory profile to file
   -h, --help               Show this help message
 `)
 }
@@ -136,13 +247,11 @@ Flags:
 }
 
 func printClearCacheUsage(w io.Writer) {
-	fmt.Fprint(w, `Usage:
-  deepwiki-site clear-cache [flags]
-
-Flags:
-  --cache-dir <dir>  Override the local repository cache directory to remove
-  -h, --help         Show this help message
-`)
+	cacheLine := "  --cache-dir <dir>  Override the local repository cache directory to remove\n"
+	if root, err := defaultCacheRoot(); err == nil && root != "" {
+		cacheLine = fmt.Sprintf("  --cache-dir <dir>  Override the local repository cache directory to remove (default %q)\n", root)
+	}
+	fmt.Fprintf(w, "Usage:\n  deepwiki-site clear-cache [flags]\n\nFlags:\n%s  -h, --help         Show this help message\n", cacheLine)
 }
 
 func defaultCacheRoot() (string, error) {
@@ -154,72 +263,46 @@ func defaultCacheRoot() (string, error) {
 }
 
 func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) error {
-	for _, a := range rawArgs {
-		if a == "-h" || a == "--help" {
-			printBuildUsage(stdout)
-			return nil
-		}
-	}
-
-	fs := flag.NewFlagSet("build", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-
 	var (
-		outDir    string
-		single    bool
-		codeFlag  bool
-		fullCode  bool
-		refresh   bool
-		basePath  string
-		cacheRoot string
-		serveNow  bool
-		host      string
-		port      int
+		outDir     = "./dist"
+		single     bool
+		codeFlag   bool
+		fullCode   bool
+		refresh    bool
+		basePath   string
+		cacheRoot  string
+		serveNow   bool
+		host       = "127.0.0.1"
+		port       = 8000
 		noOpen     bool
 		verbose    bool
 		cpuProfile string
 		memProfile string
 	)
-	fs.StringVar(&outDir, "o", "./dist", "output directory")
-	fs.StringVar(&outDir, "output", "./dist", "output directory")
-	fs.BoolVar(&single, "single", false, "build a single archive at the output root")
-	fs.BoolVar(&codeFlag, "code", false, "cache cited source files")
-	fs.BoolVar(&fullCode, "full-code", false, "cache full repository")
-	fs.BoolVar(&refresh, "refresh", false, "re-fetch code cache")
-	fs.StringVar(&basePath, "base-path", "", "URL base path prefix")
-	fs.StringVar(&cacheRoot, "cache-dir", "", "override code cache root")
-	fs.BoolVar(&serveNow, "serve", false, "start local server after building")
-	fs.StringVar(&host, "host", "127.0.0.1", "bind host")
-	fs.IntVar(&port, "port", 8000, "bind port")
-	fs.BoolVar(&noOpen, "no-open", false, "do not open browser")
-	fs.BoolVar(&verbose, "v", false, "show detailed progress")
-	fs.BoolVar(&verbose, "verbose", false, "show detailed progress")
-	fs.StringVar(&cpuProfile, "cpuprofile", "", "write CPU profile to file")
-	fs.StringVar(&memProfile, "memprofile", "", "write heap memory profile to file")
-
-	reordered := reorderArgs(rawArgs, map[string]bool{
-		"-o":           true,
-		"--output":     true,
-		"-output":      true,
-		"--base-path":  true,
-		"-base-path":   true,
-		"--cache-dir":  true,
-		"-cache-dir":   true,
-		"--host":       true,
-		"-host":        true,
-		"--port":       true,
-		"-port":        true,
-		"--cpuprofile": true,
-		"-cpuprofile":  true,
-		"--memprofile": true,
-		"-memprofile":  true,
-	})
-	if err := fs.Parse(reordered); err != nil {
-		printBuildUsage(stderr)
+	positional, helpRequested, err := parseCommandFlags("build", []flagSpec{
+		{long: "output", short: "o", kind: flagString, stringVal: &outDir},
+		{long: "single", kind: flagBool, boolVal: &single},
+		{long: "code", kind: flagBool, boolVal: &codeFlag},
+		{long: "full-code", kind: flagBool, boolVal: &fullCode},
+		{long: "refresh", kind: flagBool, boolVal: &refresh},
+		{long: "base-path", kind: flagString, stringVal: &basePath},
+		{long: "cache-dir", kind: flagString, stringVal: &cacheRoot},
+		{long: "serve", kind: flagBool, boolVal: &serveNow},
+		{long: "host", kind: flagString, stringVal: &host},
+		{long: "port", kind: flagInt, intVal: &port},
+		{long: "no-open", kind: flagBool, boolVal: &noOpen},
+		{long: "verbose", short: "v", kind: flagBool, boolVal: &verbose},
+		{long: "cpuprofile", kind: flagString, stringVal: &cpuProfile},
+		{long: "memprofile", kind: flagString, stringVal: &memProfile},
+	}, rawArgs)
+	if err != nil {
 		return err
 	}
+	if helpRequested {
+		printBuildUsage(stdout)
+		return nil
+	}
 
-	positional := fs.Args()
 	usedDefaultDir := false
 	if len(positional) == 0 {
 		positional = []string{"./archives"}
@@ -276,12 +359,37 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 	}
 
 	cleanBase := cleanBasePath(basePath)
+	archiveErr := func(idx int, err error) error {
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return context.Canceled
+		}
+		if idx > 0 {
+			return &partialBuildError{
+				err:        err,
+				completed:  idx,
+				total:      len(archivePaths),
+				outDir:     expandedOutDir,
+				hasCatalog: hasLibraryCatalog(expandedOutDir),
+			}
+		}
+		return err
+	}
+
 	for idx, archivePath := range archivePaths {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		fmt.Fprintf(stdout, "[%d/%d] Loading %s...\n", idx+1, len(archivePaths), archivePath)
 		t0 := time.Now()
-		archive, err := schema.LoadArchive(archivePath)
+		archive, err := schema.LoadArchive(ctx, archivePath)
 		if err != nil {
-			return fmt.Errorf("load archive %s: %w", archivePath, err)
+			return archiveErr(idx, fmt.Errorf("load archive %s: %w", archivePath, err))
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		loadDur := time.Since(t0)
 
@@ -302,6 +410,9 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 			Verbose:    verbose,
 		})
 		if err != nil {
+			return archiveErr(idx, err)
+		}
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		cacheDur := time.Since(tCache)
@@ -319,19 +430,22 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 
 		fmt.Fprintf(stdout, "  Generating site and Markdown layer for %s...\n", archive.Manifest.Title)
 		tModel := time.Now()
-		summary, err := model.Build(model.Options{
+		summary, err := model.Build(ctx, model.Options{
 			Archive: archive,
 			Cache:   cacheRes,
 			OutDir:  targetDir,
 			Refresh: refresh,
 		})
 		if err != nil {
-			return fmt.Errorf("build model layer for %s: %w", archive.Manifest.Title, err)
+			return archiveErr(idx, fmt.Errorf("build model layer for %s: %w", archive.Manifest.Title, err))
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		modelDur := time.Since(tModel)
 
 		tSite := time.Now()
-		if err := site.Build(site.Options{
+		if err := site.Build(ctx, site.Options{
 			Archive:    archive,
 			Cache:      cacheRes,
 			OutDir:     targetDir,
@@ -339,7 +453,10 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 			LibraryURL: libraryURL,
 			Refresh:    refresh,
 		}); err != nil {
-			return fmt.Errorf("build human site for %s: %w", archive.Manifest.Title, err)
+			return archiveErr(idx, fmt.Errorf("build human site for %s: %w", archive.Manifest.Title, err))
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		siteDur := time.Since(tSite)
 
@@ -358,7 +475,7 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 				CachedFiles:  summary.CachedFileCount,
 				RelPath:      relPath,
 			}); err != nil {
-				return fmt.Errorf("write site metadata for %s: %w", archive.Manifest.Title, err)
+				return archiveErr(idx, fmt.Errorf("write site metadata for %s: %w", archive.Manifest.Title, err))
 			}
 		}
 
@@ -380,12 +497,21 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if !single {
-		metas, err := site.BuildCatalog(site.CatalogOptions{
+		metas, err := site.BuildCatalog(ctx, site.CatalogOptions{
 			OutDir:   expandedOutDir,
 			BasePath: cleanBase,
 		})
 		if err != nil {
+			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return context.Canceled
+			}
 			return fmt.Errorf("build library catalog: %w", err)
 		}
 		fmt.Fprintf(stdout, "Updated library catalog (%d wiki(s)) -> %s\n", len(metas), expandedOutDir)
@@ -424,6 +550,7 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 			Port:   port,
 			NoOpen: noOpen,
 			Out:    stdout,
+			Err:    stderr,
 		})
 	}
 	return nil
@@ -485,33 +612,21 @@ func discoverArchives(inputs []string, usedDefaultDir bool) ([]string, error) {
 }
 
 func runClearCache(rawArgs []string, stdout, stderr io.Writer) error {
-	for _, a := range rawArgs {
-		if a == "-h" || a == "--help" {
-			printClearCacheUsage(stdout)
-			return nil
-		}
-	}
-
-	fs := flag.NewFlagSet("clear-cache", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-
 	var cacheRoot string
-	fs.StringVar(&cacheRoot, "cache-dir", "", "override code cache root")
-
-	reordered := reorderArgs(rawArgs, map[string]bool{
-		"--cache-dir": true,
-		"-cache-dir":  true,
-	})
-	if err := fs.Parse(reordered); err != nil {
-		printClearCacheUsage(stderr)
+	positional, helpRequested, err := parseCommandFlags("clear-cache", []flagSpec{
+		{long: "cache-dir", kind: flagString, stringVal: &cacheRoot},
+	}, rawArgs)
+	if err != nil {
 		return err
 	}
-	if len(fs.Args()) > 0 {
-		printClearCacheUsage(stderr)
-		return errors.New("clear-cache does not accept positional arguments")
+	if helpRequested {
+		printClearCacheUsage(stdout)
+		return nil
+	}
+	if len(positional) > 0 {
+		return &usageError{msg: "clear-cache does not accept positional arguments", command: "clear-cache"}
 	}
 
-	var err error
 	if strings.TrimSpace(cacheRoot) == "" {
 		cacheRoot, err = defaultCacheRoot()
 		if err != nil {
@@ -539,40 +654,26 @@ func runClearCache(rawArgs []string, stdout, stderr io.Writer) error {
 }
 
 func runServe(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) error {
-	for _, a := range rawArgs {
-		if a == "-h" || a == "--help" {
-			printServeUsage(stdout)
-			return nil
-		}
-	}
-
-	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-
 	var (
-		host   string
-		port   int
+		host   = "127.0.0.1"
+		port   = 8000
 		noOpen bool
 	)
-	fs.StringVar(&host, "host", "127.0.0.1", "bind host")
-	fs.IntVar(&port, "port", 8000, "bind port")
-	fs.BoolVar(&noOpen, "no-open", false, "do not open browser")
-
-	reordered := reorderArgs(rawArgs, map[string]bool{
-		"--host": true,
-		"-host":  true,
-		"--port": true,
-		"-port":  true,
-	})
-	if err := fs.Parse(reordered); err != nil {
-		printServeUsage(stderr)
+	positional, helpRequested, err := parseCommandFlags("serve", []flagSpec{
+		{long: "host", kind: flagString, stringVal: &host},
+		{long: "port", kind: flagInt, intVal: &port},
+		{long: "no-open", kind: flagBool, boolVal: &noOpen},
+	}, rawArgs)
+	if err != nil {
 		return err
 	}
+	if helpRequested {
+		printServeUsage(stdout)
+		return nil
+	}
 
-	positional := fs.Args()
 	if len(positional) > 1 {
-		printServeUsage(stderr)
-		return errors.New("serve accepts at most one <directory> path")
+		return &usageError{msg: "serve accepts at most one <directory> path", command: "serve"}
 	}
 	dirArg := "./dist"
 	if len(positional) == 1 {
@@ -590,30 +691,8 @@ func runServe(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 		Port:   port,
 		NoOpen: noOpen,
 		Out:    stdout,
+		Err:    stderr,
 	})
-}
-
-// reorderArgs moves flag tokens before positional arguments so Go's flag package
-// accepts flags placed after <archive> or <directory>.
-func reorderArgs(args []string, takesValue map[string]bool) []string {
-	var flags, pos []string
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "--" {
-			pos = append(pos, args[i+1:]...)
-			break
-		}
-		if strings.HasPrefix(a, "-") && a != "-" {
-			flags = append(flags, a)
-			if !strings.Contains(a, "=") && takesValue[a] && i+1 < len(args) {
-				i++
-				flags = append(flags, args[i])
-			}
-			continue
-		}
-		pos = append(pos, a)
-	}
-	return append(flags, pos...)
 }
 
 func cleanBasePath(raw string) string {
@@ -630,6 +709,15 @@ func cleanBasePath(raw string) string {
 		return ""
 	}
 	return strings.TrimRight(s, "/")
+}
+
+func hasLibraryCatalog(outDir string) bool {
+	for _, name := range []string{"index.html", "llms.txt"} {
+		if _, err := os.Stat(filepath.Join(outDir, name)); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func shortCommit(h string) string {

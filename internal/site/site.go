@@ -2,6 +2,7 @@ package site
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -105,7 +106,10 @@ type codeFileJSON struct {
 }
 
 // Build generates the complete static HTML site into opts.OutDir.
-func Build(opts Options) error {
+func Build(ctx context.Context, opts Options) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if opts.Archive == nil {
 		return errors.New("site: archive is nil")
 	}
@@ -150,6 +154,9 @@ func Build(opts Options) error {
 	}
 	_ = os.Remove(filepath.Join(opts.OutDir, siteCacheMarkerName))
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	chromaCSS, err := generateChromaCSS()
 	if err != nil {
 		return fmt.Errorf("site: generate chroma css: %w", err)
@@ -157,7 +164,10 @@ func Build(opts Options) error {
 	if err := writeEmbeddedAssets(opts.OutDir, chromaCSS); err != nil {
 		return fmt.Errorf("site: write embedded assets: %w", err)
 	}
-	if err := writeArchiveAssets(opts.OutDir, opts.Archive.Assets); err != nil {
+	if err := writeArchiveAssets(ctx, opts.OutDir, opts.Archive.Assets); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return err
+		}
 		return fmt.Errorf("site: write archive assets: %w", err)
 	}
 
@@ -179,6 +189,9 @@ func Build(opts Options) error {
 		shortCommit = shortCommit[:8]
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// Emit root redirect index.html
 	if err := renderToFile(filepath.Join(opts.OutDir, "index.html"), redirectTmpl, redirectPageData{
 		SiteTitle: manifest.Title,
@@ -187,6 +200,9 @@ func Build(opts Options) error {
 		return fmt.Errorf("site: write root index.html: %w", err)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// Render every article in parallel and collect search index entries in TOC order.
 	if err := os.MkdirAll(filepath.Join(opts.OutDir, "wiki"), 0o755); err != nil {
 		return fmt.Errorf("site: create wiki dir: %w", err)
@@ -216,7 +232,24 @@ func Build(opts Options) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for idx := range jobCh {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				default:
+				}
+				var (
+					idx int
+					ok  bool
+				)
+				select {
+				case <-ctx.Done():
+					return
+				case idx, ok = <-jobCh:
+					if !ok {
+						return
+					}
+				}
 				node := flatTOC[idx]
 				rawMD := opts.Archive.Articles[node.Slug]
 				bodyMD, sourcesMD := citation.ExtractRelevantSourceFiles(rawMD)
@@ -301,6 +334,9 @@ func Build(opts Options) error {
 	if firstErr != nil {
 		return firstErr
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	// Write search-index.json
 	if err := writeJSONFile(filepath.Join(opts.OutDir, "search-index.json"), searchEntries); err != nil {
@@ -320,6 +356,9 @@ func Build(opts Options) error {
 	}
 	sort.Strings(citedFiles)
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// Pre-render code-data and emit /code/index.html
 	codeSummaries, err := writeCodeData(opts.OutDir, manifest, opts.Cache, hasCodeCache, citedFiles)
 	if err != nil {
@@ -365,6 +404,9 @@ func Build(opts Options) error {
 		return fmt.Errorf("site: write code/index.html: %w", err)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if marker.ArchiveFingerprint != "" {
 		if markerBytes, err := json.Marshal(marker); err == nil {
 			_ = os.WriteFile(filepath.Join(opts.OutDir, siteCacheMarkerName), markerBytes, 0o644)
@@ -390,8 +432,11 @@ func normalizeBasePath(raw string) string {
 	return strings.TrimRight(s, "/")
 }
 
-func writeArchiveAssets(outDir string, assets map[string][]byte) error {
+func writeArchiveAssets(ctx context.Context, outDir string, assets map[string][]byte) error {
 	for rawPath, data := range assets {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		cleaned := path.Clean(strings.ReplaceAll(strings.TrimSpace(rawPath), "\\", "/"))
 		cleaned = strings.TrimPrefix(cleaned, "/")
 		if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {

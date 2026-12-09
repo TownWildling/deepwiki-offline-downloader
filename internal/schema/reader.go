@@ -2,6 +2,7 @@ package schema
 
 import (
 	"archive/zip"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,7 +16,10 @@ import (
 
 // LoadArchive reads and validates a DeepWiki archive from either a plain directory or a .zip file.
 // Zip archives may store manifest.json at the root or inside a single top-level wrapper directory.
-func LoadArchive(archivePath string) (*Archive, error) {
+func LoadArchive(ctx context.Context, archivePath string) (*Archive, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	expanded, err := ExpandPath(archivePath)
 	if err != nil {
 		return nil, err
@@ -25,18 +29,24 @@ func LoadArchive(archivePath string) (*Archive, error) {
 		return nil, fmt.Errorf("stat archive %q: %w", expanded, err)
 	}
 	if info.IsDir() {
-		return loadFromDir(expanded)
+		return loadFromDir(ctx, expanded)
 	}
-	return loadFromZip(expanded)
+	return loadFromZip(ctx, expanded)
 }
 
-func loadFromDir(root string) (*Archive, error) {
+func loadFromDir(ctx context.Context, root string) (*Archive, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	manifestBytes, err := os.ReadFile(filepath.Join(root, "manifest.json"))
 	if err != nil {
 		return nil, fmt.Errorf("read manifest.json: %w", err)
 	}
 
 	readFile := func(rel string) ([]byte, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		cleaned, err := cleanArchiveRelPath(rel)
 		if err != nil {
 			return nil, err
@@ -44,18 +54,18 @@ func loadFromDir(root string) (*Archive, error) {
 		return os.ReadFile(filepath.Join(root, filepath.FromSlash(cleaned)))
 	}
 
-	arch, err := assembleArchive(manifestBytes, readFile)
+	arch, err := assembleArchive(ctx, manifestBytes, readFile)
 	if err != nil {
 		return nil, err
 	}
 
 	// Load all files present under assets/ and diagrams/.
-	if err := walkDirSubtree(root, "assets", func(rel string, data []byte) {
+	if err := walkDirSubtree(ctx, root, "assets", func(rel string, data []byte) {
 		arch.Assets[rel] = data
 	}); err != nil {
 		return nil, err
 	}
-	if err := walkDirSubtree(root, "diagrams", func(rel string, data []byte) {
+	if err := walkDirSubtree(ctx, root, "diagrams", func(rel string, data []byte) {
 		arch.Diagrams[rel] = string(data)
 	}); err != nil {
 		return nil, err
@@ -64,7 +74,10 @@ func loadFromDir(root string) (*Archive, error) {
 	return arch, nil
 }
 
-func walkDirSubtree(root, subdir string, fn func(rel string, data []byte)) error {
+func walkDirSubtree(ctx context.Context, root, subdir string, fn func(rel string, data []byte)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	subPath := filepath.Join(root, subdir)
 	info, err := os.Stat(subPath)
 	if err != nil {
@@ -78,6 +91,9 @@ func walkDirSubtree(root, subdir string, fn func(rel string, data []byte)) error
 	}
 	return filepath.WalkDir(subPath, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if d.IsDir() {
@@ -96,7 +112,10 @@ func walkDirSubtree(root, subdir string, fn func(rel string, data []byte)) error
 	})
 }
 
-func loadFromZip(zipPath string) (*Archive, error) {
+func loadFromZip(ctx context.Context, zipPath string) (*Archive, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return nil, fmt.Errorf("open zip archive %q: %w", zipPath, err)
@@ -110,6 +129,9 @@ func loadFromZip(zipPath string) (*Archive, error) {
 
 	entries := make(map[string]*zip.File, len(zr.File))
 	for _, f := range zr.File {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if f.FileInfo().IsDir() {
 			continue
 		}
@@ -131,6 +153,9 @@ func loadFromZip(zipPath string) (*Archive, error) {
 	}
 
 	readZipEntry := func(f *zip.File) ([]byte, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		rc, err := f.Open()
 		if err != nil {
 			return nil, err
@@ -149,6 +174,9 @@ func loadFromZip(zipPath string) (*Archive, error) {
 	}
 
 	readFile := func(rel string) ([]byte, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		cleaned, err := cleanArchiveRelPath(rel)
 		if err != nil {
 			return nil, err
@@ -160,22 +188,31 @@ func loadFromZip(zipPath string) (*Archive, error) {
 		return readZipEntry(f)
 	}
 
-	arch, err := assembleArchive(manifestBytes, readFile)
+	arch, err := assembleArchive(ctx, manifestBytes, readFile)
 	if err != nil {
 		return nil, err
 	}
 
 	for rel, f := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		switch {
 		case strings.HasPrefix(rel, "assets/"):
 			data, err := readZipEntry(f)
 			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
 				return nil, fmt.Errorf("read asset %s: %w", rel, err)
 			}
 			arch.Assets[rel] = data
 		case strings.HasPrefix(rel, "diagrams/"):
 			data, err := readZipEntry(f)
 			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
 				return nil, fmt.Errorf("read diagram %s: %w", rel, err)
 			}
 			arch.Diagrams[rel] = string(data)
@@ -219,7 +256,10 @@ func findZipRootPrefix(files []*zip.File) (string, error) {
 	return "", errors.New("zip archive missing manifest.json at root or top-level wrapper directory")
 }
 
-func assembleArchive(manifestBytes []byte, readFile func(rel string) ([]byte, error)) (*Archive, error) {
+func assembleArchive(ctx context.Context, manifestBytes []byte, readFile func(rel string) ([]byte, error)) (*Archive, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var m Manifest
 	if err := json.Unmarshal(manifestBytes, &m); err != nil {
 		return nil, fmt.Errorf("parse manifest.json: %w", err)
@@ -240,9 +280,15 @@ func assembleArchive(manifestBytes []byte, readFile func(rel string) ([]byte, er
 	var loadNodes func(nodes []TocNode) error
 	loadNodes = func(nodes []TocNode) error {
 		for i := range nodes {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			node := &nodes[i]
 			data, err := readFile(node.File)
 			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
 				return fmt.Errorf("missing or unreadable article file %q for toc node %q: %w", node.File, node.Slug, err)
 			}
 			base := SanitizeSlug(node.Slug)
@@ -273,6 +319,9 @@ func assembleArchive(manifestBytes []byte, readFile func(rel string) ([]byte, er
 	}
 
 	for _, asset := range m.Assets {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		cleaned, err := cleanArchiveRelPath(asset.Path)
 		if err != nil {
 			continue
@@ -283,6 +332,9 @@ func assembleArchive(manifestBytes []byte, readFile func(rel string) ([]byte, er
 	}
 
 	for _, diag := range m.Diagrams {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		cleaned, err := cleanArchiveRelPath(diag.File)
 		if err != nil {
 			continue
