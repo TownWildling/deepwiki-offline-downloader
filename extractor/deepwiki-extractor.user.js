@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DeepWiki Archive Extractor
 // @namespace    https://deepwiki.com/
-// @version      0.1.1
+// @version      0.2.0
 // @license      MIT
 // @description  Export complete DeepWiki repositories (TOC, Markdown, diagrams) as a portable schema v1 ZIP archive.
 // @match        https://deepwiki.com/*/*

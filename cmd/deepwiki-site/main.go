@@ -25,7 +25,7 @@ import (
 	"deepwiki-site/internal/site"
 )
 
-const version = "0.2.0"
+const version = "0.3.0"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
