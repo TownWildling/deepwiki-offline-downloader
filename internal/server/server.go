@@ -78,24 +78,33 @@ func serveOnDemandHighlight(w http.ResponseWriter, r *http.Request, absRoot, cle
 
 	prefix := strings.TrimSuffix(cleanURLPath, highlightEndpointSuffix)
 	prefix = strings.TrimPrefix(prefix, "/")
-	wikiRoot := absRoot
+	relCodeDir := "code"
 	if prefix != "" {
-		wikiRoot = filepath.Join(absRoot, filepath.FromSlash(prefix))
-	}
-	codeRoot := filepath.Clean(filepath.Join(wikiRoot, "code"))
-	targetPath := filepath.Clean(filepath.Join(codeRoot, filepath.FromSlash(cleanedRel)))
-	if !isWithinDir(absRoot, codeRoot) || !isWithinDir(codeRoot, targetPath) {
-		http.Error(w, "invalid file path", http.StatusBadRequest)
-		return
+		relCodeDir = filepath.Join(filepath.FromSlash(prefix), "code")
 	}
 
-	info, err := os.Stat(targetPath)
+	root, err := os.OpenRoot(absRoot)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer root.Close()
+
+	codeRoot, err := root.OpenRoot(relCodeDir)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer codeRoot.Close()
+
+	relTarget := filepath.FromSlash(cleanedRel)
+	info, err := codeRoot.Stat(relTarget)
 	if err != nil || info.IsDir() {
 		http.NotFound(w, r)
 		return
 	}
 
-	cacheKey := fmt.Sprintf("%s|%d|%d", targetPath, info.Size(), info.ModTime().UnixNano())
+	cacheKey := fmt.Sprintf("%s|%s|%d|%d", relCodeDir, cleanedRel, info.Size(), info.ModTime().UnixNano())
 	if cached, ok := cache.Load(cacheKey); ok {
 		payload := cached.([]byte)
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -105,7 +114,7 @@ func serveOnDemandHighlight(w http.ResponseWriter, r *http.Request, absRoot, cle
 		return
 	}
 
-	raw, err := os.ReadFile(targetPath)
+	raw, err := codeRoot.ReadFile(relTarget)
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -120,14 +129,6 @@ func serveOnDemandHighlight(w http.ResponseWriter, r *http.Request, absRoot, cle
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(payload)
 	}
-}
-
-func isWithinDir(baseDir, target string) bool {
-	rel, err := filepath.Rel(baseDir, target)
-	if err != nil {
-		return false
-	}
-	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func Serve(ctx context.Context, opts Options) error {

@@ -2,7 +2,18 @@
   'use strict';
 
   var body = document.body;
-  var basePath = body.getAttribute('data-base-path') || '';
+
+  function sanitizeBasePath(raw) {
+    var s = String(raw || '').trim();
+    if (!s || s === '/' || s.charAt(0) !== '/' || s.indexOf('//') === 0) {
+      return '';
+    }
+    var segments = s.replace(/\/+$/, '').split('/').filter(Boolean);
+    if (!segments.length) return '';
+    return '/' + segments.map(encodeURIComponent).join('/');
+  }
+
+  var basePath = sanitizeBasePath(body.getAttribute('data-base-path'));
   var hasCodeCache = body.getAttribute('data-has-code-cache') === 'true';
   var repoOwner = body.getAttribute('data-owner') || '';
   var repoName = body.getAttribute('data-repo') || '';
@@ -474,7 +485,7 @@
     if (startLine > 0) {
       localHref += '#L' + startLine + '-L' + (endLine >= startLine ? endLine : startLine);
     }
-    if (hasCodeCache && modalOpenPage) {
+    if (hasCodeCache && modalOpenPage && localHref.charAt(0) === '/' && localHref.indexOf('//') !== 0) {
       modalOpenPage.href = localHref;
       modalOpenPage.hidden = false;
     } else if (modalOpenPage) {

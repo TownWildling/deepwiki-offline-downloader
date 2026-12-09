@@ -378,7 +378,17 @@ func TestOnDemandHighlightEndpoint(t *testing.T) {
 		}
 	}
 
-	// 5. Missing file returns 404 with endpoint marker header
+	// 5. Symlink escaping code root is rejected
+	symlinkPath := filepath.Join(dir, "code", "escape.txt")
+	if err := os.Symlink(filepath.Join(dir, "secret.txt"), symlinkPath); err == nil {
+		recSym := httptest.NewRecorder()
+		h.ServeHTTP(recSym, httptest.NewRequest(http.MethodGet, "/code-data/highlight?file=escape.txt", nil))
+		if recSym.Code != http.StatusNotFound {
+			t.Fatalf("symlink escape status = %d, want 404", recSym.Code)
+		}
+	}
+
+	// 6. Missing file returns 404 with endpoint marker header
 	recMiss := httptest.NewRecorder()
 	h.ServeHTTP(recMiss, httptest.NewRequest(http.MethodGet, "/code-data/highlight?file=nope.go", nil))
 	if recMiss.Code != http.StatusNotFound {
