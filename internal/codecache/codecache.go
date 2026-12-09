@@ -192,6 +192,17 @@ func cloneAndCheckout(ctx context.Context, gitBin string, opts Options, cacheDir
 		gitOut = opts.Progress
 	}
 
+	if opts.Mode == ModeFull {
+		if opts.Progress != nil {
+			fmt.Fprintf(opts.Progress, "  Fetching commit %s from %s (shallow full mode)...\n", shortHash(opts.CommitHash), opts.GitHubURL)
+		}
+		if err := shallowFetchFullCommit(ctx, gitBin, opts.GitHubURL, opts.CommitHash, cacheDir, gitOut); err == nil {
+			return nil
+		}
+		// Fallback to standard clone when the remote does not support single-commit shallow fetch.
+		_ = os.RemoveAll(cacheDir)
+	}
+
 	if opts.Progress != nil {
 		fmt.Fprintf(opts.Progress, "  Cloning %s (%s mode)...\n", opts.GitHubURL, opts.Mode)
 	}
@@ -231,6 +242,32 @@ func cloneAndCheckout(ctx context.Context, gitBin string, opts Options, cacheDir
 		return err
 	}
 	return nil
+}
+
+func shallowFetchFullCommit(ctx context.Context, gitBin, repoURL, commitHash, cacheDir string, gitOut io.Writer) error {
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		return err
+	}
+	if err := runGit(ctx, gitBin, cacheDir, nil, "init"); err != nil {
+		return err
+	}
+	if err := runGit(ctx, gitBin, cacheDir, nil, "remote", "add", "origin", repoURL); err != nil {
+		return err
+	}
+	fetchArgs := []string{"fetch", "--depth=1"}
+	if gitOut != nil {
+		fetchArgs = append(fetchArgs, "--progress")
+	}
+	fetchArgs = append(fetchArgs, "origin", commitHash)
+	if err := runGit(ctx, gitBin, cacheDir, gitOut, fetchArgs...); err != nil {
+		return err
+	}
+	checkoutArgs := []string{"checkout", "--detach"}
+	if gitOut != nil {
+		checkoutArgs = append(checkoutArgs, "--progress")
+	}
+	checkoutArgs = append(checkoutArgs, "FETCH_HEAD")
+	return runGit(ctx, gitBin, cacheDir, gitOut, checkoutArgs...)
 }
 
 func verifyCommit(ctx context.Context, gitBin, cacheDir, commitHash string, blobless bool, gitOut io.Writer) error {

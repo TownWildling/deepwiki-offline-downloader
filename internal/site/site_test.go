@@ -279,15 +279,20 @@ func TestBuildWithCachedCode(t *testing.T) {
 	if !codeIdx.Cached || len(codeIdx.Files) != 3 {
 		t.Fatalf("unexpected code-data index: cached=%v files=%d", codeIdx.Cached, len(codeIdx.Files))
 	}
-	var mainSummary *codeFileSummary
+	var mainSummary, extraSummary *codeFileSummary
 	for i := range codeIdx.Files {
-		if codeIdx.Files[i].Path == "lib/main.go" {
+		switch codeIdx.Files[i].Path {
+		case "lib/main.go":
 			mainSummary = &codeIdx.Files[i]
-			break
+		case "extra.txt":
+			extraSummary = &codeIdx.Files[i]
 		}
 	}
-	if mainSummary == nil || !mainSummary.Cited {
-		t.Fatalf("expected lib/main.go to be present and marked cited in code-data/index.json")
+	if mainSummary == nil || !mainSummary.Cited || mainSummary.DataFile == "" {
+		t.Fatalf("expected lib/main.go to be present, cited, and pre-highlighted in code-data/index.json")
+	}
+	if extraSummary == nil || extraSummary.Cited || extraSummary.DataFile != "" {
+		t.Fatalf("expected uncited extra.txt to omit pre-highlighted DataFile in code-data/index.json, got %+v", extraSummary)
 	}
 	var mainFile codeFileJSON
 	if err := json.Unmarshal([]byte(readFileString(t, filepath.Join(outDir, "code-data", filepath.FromSlash(mainSummary.DataFile)))), &mainFile); err != nil {

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"fmt"
 	"html"
+	"path"
 	"strings"
+	"sync"
 
 	"github.com/alecthomas/chroma/v2"
 	chromahtml "github.com/alecthomas/chroma/v2/formatters/html"
@@ -104,16 +106,41 @@ func highlightCodeBlock(code, lang string) (string, string) {
 	return buf.String(), langName
 }
 
+var lexerMatchCache sync.Map // map[string]chroma.Lexer
+
+func cachedMatchLexer(filePath string) chroma.Lexer {
+	base := path.Base(filePath)
+	ext := strings.ToLower(path.Ext(base))
+	key := "ext:" + ext
+	if ext == "" || strings.EqualFold(base, "CMakeLists.txt") || strings.EqualFold(base, "Makefile") || strings.EqualFold(base, "Dockerfile") {
+		key = "base:" + strings.ToLower(base)
+	}
+	if cached, ok := lexerMatchCache.Load(key); ok {
+		if l, _ := cached.(chroma.Lexer); l != nil {
+			return l
+		}
+		return nil
+	}
+	lexer := lexers.Match(filePath)
+	if lexer != nil {
+		lexer = chroma.Coalesce(lexer)
+	}
+	lexerMatchCache.Store(key, lexer)
+	return lexer
+}
+
 // highlightFileLines highlights a source file into per-line HTML fragments using Chroma classes.
 func highlightFileLines(filePath, content string) (langName string, lines []string) {
-	lexer := lexers.Match(filePath)
+	lexer := cachedMatchLexer(filePath)
 	if lexer == nil {
 		lexer = lexers.Analyse(content)
+		if lexer != nil {
+			lexer = chroma.Coalesce(lexer)
+		}
 	}
 	if lexer == nil {
-		lexer = lexers.Fallback
+		lexer = chroma.Coalesce(lexers.Fallback)
 	}
-	lexer = chroma.Coalesce(lexer)
 	if cfg := lexer.Config(); cfg != nil && cfg.Name != "" {
 		langName = cfg.Name
 	} else {
