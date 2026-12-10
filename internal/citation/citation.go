@@ -382,22 +382,21 @@ func CollectSnippetsFromArticles(articles map[string]*Article) []SnippetKey {
 func scanSpans(md string) []Span {
 	var spans []Span
 	offset := 0
-	scanLinesWithContext(md, func(line, nl, contextFile string, inFence bool) {
+	scanLinesWithContext(md, func(line, nl, contextFile string, inSources, inFence bool) {
 		lineOffset := offset
 		offset += len(line) + len(nl)
 		if inFence {
 			return
 		}
-		isSrc := isSourcesLine(strings.TrimSpace(strings.TrimSuffix(line, "\r")))
-		if !isSrc && strings.IndexByte(line, '[') == -1 && strings.IndexByte(line, ':') == -1 {
+		if !inSources && strings.IndexByte(line, '[') == -1 && strings.IndexByte(line, ':') == -1 {
 			return
 		}
-		spans = append(spans, scanLineSpans(line, lineOffset, contextFile, isSrc, true)...)
+		spans = append(spans, scanLineSpans(line, lineOffset, contextFile, inSources, true)...)
 	})
 	return spans
 }
 
-func scanLinesWithContext(md string, visit func(line, nl, contextFile string, inFence bool)) {
+func scanLinesWithContext(md string, visit func(line, nl, contextFile string, inSources, inFence bool)) {
 	var fenceChar byte
 	var fenceLen int
 
@@ -420,22 +419,22 @@ func scanLinesWithContext(md string, visit func(line, nl, contextFile string, in
 					fenceChar = 0
 					fenceLen = 0
 				}
-				visit(line, nl, "", true)
+				visit(line, nl, "", false, true)
 				continue
 			}
 			if ch, n := openingFence(trimmedCR); n > 0 {
 				fenceChar = ch
 				fenceLen = n
-				visit(line, nl, "", true)
+				visit(line, nl, "", false, true)
 				continue
 			}
-			visit(line, nl, "", false)
+			visit(line, nl, "", false, false)
 		}
 		return
 	}
 
 	rawLines := splitLinesKeepNL(md)
-	contextFiles := computeBareLineContextFiles(rawLines)
+	contexts := computeLineContexts(rawLines)
 	for idx, entry := range rawLines {
 		line := entry.text
 		nl := entry.nl
@@ -445,22 +444,27 @@ func scanLinesWithContext(md string, visit func(line, nl, contextFile string, in
 				fenceChar = 0
 				fenceLen = 0
 			}
-			visit(line, nl, "", true)
+			visit(line, nl, "", false, true)
 			continue
 		}
 		if ch, n := openingFence(trimmedCR); n > 0 {
 			fenceChar = ch
 			fenceLen = n
-			visit(line, nl, "", true)
+			visit(line, nl, "", false, true)
 			continue
 		}
-		visit(line, nl, contextFiles[idx], false)
+		visit(line, nl, contexts[idx].contextFile, contexts[idx].inSources, false)
 	}
 }
 
 type mdLine struct {
 	text string
 	nl   string
+}
+
+type lineContext struct {
+	contextFile string
+	inSources   bool
 }
 
 func splitLinesKeepNL(md string) []mdLine {
@@ -478,21 +482,82 @@ func splitLinesKeepNL(md string) []mdLine {
 	return lines
 }
 
-func isSourcesLine(trimmed string) bool {
+func stripSourcesPrefix(trimmed string) (rest string, singular bool, ok bool) {
 	if strings.HasPrefix(trimmed, "**") {
 		s := trimmed[2:]
-		return strings.HasPrefix(s, "Sources**:") ||
-			strings.HasPrefix(s, "Sources:**") ||
-			strings.HasPrefix(s, "Source**:") ||
-			strings.HasPrefix(s, "Source:**")
+		for _, p := range []string{"Sources**:", "Sources:**"} {
+			if strings.HasPrefix(s, p) {
+				return strings.TrimSpace(s[len(p):]), false, true
+			}
+		}
+		for _, p := range []string{"Source**:", "Source:**"} {
+			if strings.HasPrefix(s, p) {
+				return strings.TrimSpace(s[len(p):]), true, true
+			}
+		}
+		return "", false, false
 	}
-	return strings.HasPrefix(trimmed, "Sources:") || strings.HasPrefix(trimmed, "Source:")
+	if strings.HasPrefix(trimmed, "Sources:") {
+		return strings.TrimSpace(trimmed[len("Sources:"):]), false, true
+	}
+	if strings.HasPrefix(trimmed, "Source:") {
+		return strings.TrimSpace(trimmed[len("Source:"):]), true, true
+	}
+	return "", false, false
 }
 
-// computeBareLineContextFiles maps each line inside a heading/Sources block to its
-// unambiguous source file when the closing Sources: line references exactly one file.
-func computeBareLineContextFiles(lines []mdLine) []string {
-	ctx := make([]string, len(lines))
+func isSourcesLine(trimmed string) bool {
+	rest, singular, ok := stripSourcesPrefix(trimmed)
+	if !ok {
+		return false
+	}
+	if !singular || rest == "" {
+		return true
+	}
+	_, onlyCits := scanCitationOnlyLine(rest)
+	return onlyCits
+}
+
+func scanCitationOnlyLine(line string) ([]Span, bool) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return nil, false
+	}
+	if len(trimmed) >= 2 && (trimmed[0] == '-' || trimmed[0] == '*' || trimmed[0] == '+') && (trimmed[1] == ' ' || trimmed[1] == '\t') {
+		trimmed = strings.TrimSpace(trimmed[2:])
+	}
+	spans := scanLineSpans(trimmed, 0, "", true, false)
+	if len(spans) == 0 {
+		return nil, false
+	}
+	pos := 0
+	for _, sp := range spans {
+		if !isCitationListSep(trimmed[pos:sp.Start]) {
+			return nil, false
+		}
+		pos = sp.End
+	}
+	if !isCitationListSep(trimmed[pos:]) {
+		return nil, false
+	}
+	return spans, true
+}
+
+func isCitationListSep(s string) bool {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ' ', '\t', ',', ';', '|', '.', '-', '*':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// computeLineContexts maps each line to its Sources-block membership and its
+// unambiguous source file when the closing Sources: block references exactly one file.
+func computeLineContexts(lines []mdLine) []lineContext {
+	ctx := make([]lineContext, len(lines))
 	var fenceChar byte
 	var fenceLen int
 	blockStart := 0
@@ -519,42 +584,42 @@ func computeBareLineContextFiles(lines []mdLine) []string {
 			continue
 		}
 		if isSourcesLine(trimmed) {
+			ctx[idx].inSources = true
 			var paths []string
 			seen := make(map[string]struct{})
-			collect := func(line string) int {
-				spans := scanLineSpans(line, 0, "", true, false)
-				count := 0
+			addSpans := func(spans []Span) {
 				for _, sp := range spans {
 					for _, c := range sp.Citations {
-						count++
 						if _, ok := seen[c.Path]; !ok {
 							seen[c.Path] = struct{}{}
 							paths = append(paths, c.Path)
 						}
 					}
 				}
-				return count
 			}
+			addSpans(scanLineSpans(entry.text, 0, "", true, false))
+
 			lastIdx := idx
-			if collect(entry.text) == 0 {
-				for k := idx + 1; k < len(lines); k++ {
-					nextCR := strings.TrimSuffix(lines[k].text, "\r")
-					nextTrimmed := strings.TrimSpace(nextCR)
-					if nextTrimmed == "" || isATXHeading(nextTrimmed) || isSourcesLine(nextTrimmed) {
-						break
-					}
-					if _, n := openingFence(nextCR); n > 0 {
-						break
-					}
-					if collect(lines[k].text) == 0 {
-						break
-					}
-					lastIdx = k
+			for k := idx + 1; k < len(lines); k++ {
+				nextCR := strings.TrimSuffix(lines[k].text, "\r")
+				nextTrimmed := strings.TrimSpace(nextCR)
+				if nextTrimmed == "" || isATXHeading(nextTrimmed) || isSourcesLine(nextTrimmed) {
+					break
 				}
+				if _, n := openingFence(nextCR); n > 0 {
+					break
+				}
+				spans, ok := scanCitationOnlyLine(nextCR)
+				if !ok {
+					break
+				}
+				ctx[k].inSources = true
+				addSpans(spans)
+				lastIdx = k
 			}
 			if len(paths) == 1 {
 				for j := blockStart; j < idx; j++ {
-					ctx[j] = paths[0]
+					ctx[j].contextFile = paths[0]
 				}
 			}
 			idx = lastIdx
@@ -709,34 +774,105 @@ func scanLineSpans(line string, lineOffset int, contextFile string, isSrc, inclu
 		}
 
 		// Plain-text path:range token (e.g. readme.md:1-1191 on Sources: lines or table cells).
-		if (i == 0 || isPlainCiteBoundaryBefore(line[i-1])) && isPlainCiteChar(line[i]) {
-			j := i
-			for j < len(line) && isPlainCiteChar(line[j]) {
-				j++
+		if (i == 0 || isPlainCiteBoundaryBefore(line[i-1])) && isPlainPathChar(line[i]) {
+			if end, cits, ok := scanPlainCitation(line, i); ok {
+				spans = append(spans, Span{
+					Start:     lineOffset + i,
+					End:       lineOffset + end,
+					Citations: cits,
+				})
+				i = end
+				continue
 			}
-			tokEnd := j
-			for tokEnd > i && (line[tokEnd-1] == ',' || line[tokEnd-1] == '.' || line[tokEnd-1] == ':' || line[tokEnd-1] == '-') {
-				tokEnd--
+			for i < len(line) && isPlainPathChar(line[i]) {
+				i++
 			}
-			if tokEnd > i {
-				tok := line[i:tokEnd]
-				if cits := parseInlineTextCitation(tok, tok, false); len(cits) > 0 {
-					spans = append(spans, Span{
-						Start:     lineOffset + i,
-						End:       lineOffset + tokEnd,
-						Citations: cits,
-					})
-					i = tokEnd
-					continue
-				}
-			}
-			i = j
 			continue
 		}
 
 		i++
 	}
 	return spans
+}
+
+func scanPlainCitation(line string, start int) (int, []Citation, bool) {
+	p := start
+	for p < len(line) && isPlainPathChar(line[p]) {
+		p++
+	}
+	if p == start || p >= len(line) || line[p] != ':' {
+		return 0, nil, false
+	}
+	rEnd, ok := scanPlainLineRange(line, p+1)
+	if !ok {
+		return 0, nil, false
+	}
+	for rEnd < len(line) && line[rEnd] == ',' {
+		nextEnd, ok := scanPlainLineRange(line, rEnd+1)
+		if !ok {
+			break
+		}
+		rEnd = nextEnd
+	}
+	tok := line[start:rEnd]
+	cits := parsePlainTextCitation(tok)
+	if len(cits) == 0 {
+		return 0, nil, false
+	}
+	return rEnd, cits, true
+}
+
+func scanPlainLineRange(line string, pos int) (int, bool) {
+	i := pos
+	for i < len(line) && line[i] >= '0' && line[i] <= '9' {
+		i++
+	}
+	if i == pos {
+		return 0, false
+	}
+	if i < len(line) && line[i] == '-' {
+		dash := i
+		i++
+		for i < len(line) && line[i] >= '0' && line[i] <= '9' {
+			i++
+		}
+		if i == dash+1 {
+			i = dash
+		}
+	}
+	if i < len(line) && !isPlainCiteBoundaryAfter(line[i]) {
+		return 0, false
+	}
+	return i, true
+}
+
+func parsePlainTextCitation(tok string) []Citation {
+	cits := parseInlineTextCitation(tok, tok, false)
+	if len(cits) == 0 {
+		return nil
+	}
+	p := cits[0].Path
+	if !strings.Contains(p, "/") {
+		if !hasValidPlainFileName(p) {
+			return nil
+		}
+		if len(cits) == 1 && cits[0].StartLine == cits[0].EndLine {
+			return nil
+		}
+	}
+	return cits
+}
+
+func hasValidPlainFileName(p string) bool {
+	if dot := strings.LastIndexByte(p, '.'); dot >= 0 {
+		ext := p[dot+1:]
+		if ext == "" {
+			return false
+		}
+		c := ext[0]
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+	}
+	return true
 }
 
 func parseBareBracket(line string, start int) (inner string, end int, ok bool) {
@@ -829,12 +965,20 @@ func isPlainCiteBoundaryBefore(b byte) bool {
 	return false
 }
 
-func isPlainCiteChar(b byte) bool {
+func isPlainCiteBoundaryAfter(b byte) bool {
+	switch b {
+	case ' ', '\t', '\r', '\n', ',', '.', ';', ':', ')', ']', '>', '|', '*', '_':
+		return true
+	}
+	return false
+}
+
+func isPlainPathChar(b byte) bool {
 	if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
 		return true
 	}
 	switch b {
-	case '_', '.', '/', '-', ':', ',':
+	case '_', '.', '/', '-':
 		return true
 	}
 	return false

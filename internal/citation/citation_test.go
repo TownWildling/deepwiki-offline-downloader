@@ -334,3 +334,62 @@ func TestUnlinkedAndAlternativeCitationShapes(t *testing.T) {
 		t.Fatalf("ParseMarkdown unlinked/alternative mismatch:\ngot:  %+v\nwant: %+v", got, want)
 	}
 }
+
+func TestCitationEdgeCasesRegression(t *testing.T) {
+	t.Run("comma-joined plain citations without spaces", func(t *testing.T) {
+		md := "**Sources**: readme.md:1-1191,contributing.md:1-31\n" +
+			"Table: readme.md:93-121,High-level\n" +
+			"Multi-range: a.ts:10-20,30-40\n"
+		got := ParseMarkdown(md)
+		want := []Citation{
+			{Raw: "readme.md:1-1191", Label: "readme.md:1-1191", Path: "readme.md", StartLine: 1, EndLine: 1191, Kind: KindRange},
+			{Raw: "contributing.md:1-31", Label: "contributing.md:1-31", Path: "contributing.md", StartLine: 1, EndLine: 31, Kind: KindRange},
+			{Raw: "readme.md:93-121", Label: "readme.md:93-121", Path: "readme.md", StartLine: 93, EndLine: 121, Kind: KindRange},
+			{Raw: "a.ts:10-20,30-40", Label: "a.ts:10-20", Path: "a.ts", StartLine: 10, EndLine: 20, Kind: KindRange},
+			{Raw: "a.ts:10-20,30-40", Label: "a.ts:30-40", Path: "a.ts", StartLine: 30, EndLine: 40, Kind: KindRange},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("mismatch:\ngot:  %+v\nwant: %+v", got, want)
+		}
+	})
+
+	t.Run("sources line with inline citation plus continuation line", func(t *testing.T) {
+		md := "## S\n\nSee [15]().\n\nSources: readme.md:1-10\nother.go:1-5\n"
+		got := ParseMarkdown(md)
+		want := []Citation{
+			{Raw: "readme.md:1-10", Label: "readme.md:1-10", Path: "readme.md", StartLine: 1, EndLine: 10, Kind: KindRange},
+			{Raw: "other.go:1-5", Label: "other.go:1-5", Path: "other.go", StartLine: 1, EndLine: 5, Kind: KindRange},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("mismatch:\ngot:  %+v\nwant: %+v", got, want)
+		}
+	})
+
+	t.Run("file-only backtick path on multiline sources continuation", func(t *testing.T) {
+		md := "## S\n\nSee [15]().\n\nSources:\n`.github/CODEOWNERS`\n"
+		got := ParseMarkdown(md)
+		want := []Citation{
+			{Raw: "[15]()", Label: "15", Path: ".github/CODEOWNERS", StartLine: 15, EndLine: 15, Kind: KindRange},
+			{Raw: "`.github/CODEOWNERS`", Label: ".github/CODEOWNERS", Path: ".github/CODEOWNERS", Kind: KindFile},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("mismatch:\ngot:  %+v\nwant: %+v", got, want)
+		}
+	})
+
+	t.Run("prose line starting with Source: is not a sources closer", func(t *testing.T) {
+		md := "## S\n\nSee [15]().\n\nSource: only `readme.md` is mentioned.\n"
+		got := ParseMarkdown(md)
+		if len(got) != 0 {
+			t.Fatalf("expected no citations, got: %+v", got)
+		}
+	})
+
+	t.Run("bare host:port and version strings are not citations", func(t *testing.T) {
+		md := "Connect to api.service:443 or example.com:8080/health using go1.21:1-5 and Node.js:12.\n"
+		got := ParseMarkdown(md)
+		if len(got) != 0 {
+			t.Fatalf("expected no citations, got: %+v", got)
+		}
+	})
+}
