@@ -60,7 +60,7 @@ func writeArticlesAndFull(
 
 	for idx, node := range flatTOC {
 		full.WriteString("\n================================================================================\nArticle ")
-		full.WriteString([invalid URL])
+		full.WriteString(node.ID)
 		full.WriteString(": ")
 		full.WriteString(node.Title)
 		full.WriteString(" (md/")

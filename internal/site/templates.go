@@ -276,7 +276,7 @@ const sharedTemplates = `{{define "head"}}
   <div class="dw-header-right">
     <a class="dw-header-link" href="{{.GitHubURL}}" target="_blank" rel="noopener noreferrer">GitHub</a>
     <a class="dw-header-link" href="{{.DeepWikiURL}}" target="_blank" rel="noopener noreferrer">DeepWiki</a>
-    <a class="dw-code-btn{{if .HasCodeCache}} dw-code-btn-cached{{end}}" href="{{.CodeURL}}">{{.CodeButtonText}}</a>
+    <a class="dw-code-btn{{if .HasCodeCache}} dw-code-btn-cached{{end}}" href="{{.CodeURL}}">{{if .HasCodeCache}}Code cached{{else}}Code{{end}}</a>
     <button type="button" id="dw-theme-toggle" class="dw-theme-btn" aria-label="Toggle color theme" title="Toggle light/dark theme">Theme</button>
   </div>
 </header>

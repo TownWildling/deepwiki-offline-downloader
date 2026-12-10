@@ -14,9 +14,8 @@ import (
 	"strings"
 	"time"
 
-	"deepwiki-site/internal/citation"
+	"deepwiki-site/internal/build"
 	"deepwiki-site/internal/codecache"
-	"deepwiki-site/internal/model"
 	"deepwiki-site/internal/schema"
 	"deepwiki-site/internal/server"
 	"deepwiki-site/internal/site"
@@ -279,20 +278,20 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 		memProfile string
 	)
 	positional, helpRequested, err := parseCommandFlags("build", []flagSpec{
-		{long: "output", short: "o", kind: flagString, stringVal: &outDir},
-		{long: "single", kind: flagBool, boolVal: &single},
-		{long: "code", kind: flagBool, boolVal: &codeFlag},
-		{long: "full-code", kind: flagBool, boolVal: &fullCode},
-		{long: "refresh", kind: flagBool, boolVal: &refresh},
-		{long: "base-path", kind: flagString, stringVal: &basePath},
-		{long: "cache-dir", kind: flagString, stringVal: &cacheRoot},
-		{long: "serve", kind: flagBool, boolVal: &serveNow},
-		{long: "host", kind: flagString, stringVal: &host},
-		{long: "port", kind: flagInt, intVal: &port},
-		{long: "no-open", kind: flagBool, boolVal: &noOpen},
-		{long: "verbose", short: "v", kind: flagBool, boolVal: &verbose},
-		{long: "cpuprofile", kind: flagString, stringVal: &cpuProfile},
-		{long: "memprofile", kind: flagString, stringVal: &memProfile},
+		{long: "output", short: "o", value: stringFlag{&outDir}},
+		{long: "single", value: boolFlag{&single}},
+		{long: "code", value: boolFlag{&codeFlag}},
+		{long: "full-code", value: boolFlag{&fullCode}},
+		{long: "refresh", value: boolFlag{&refresh}},
+		{long: "base-path", value: stringFlag{&basePath}},
+		{long: "cache-dir", value: stringFlag{&cacheRoot}},
+		{long: "serve", value: boolFlag{&serveNow}},
+		{long: "host", value: stringFlag{&host}},
+		{long: "port", value: intFlag{&port}},
+		{long: "no-open", value: boolFlag{&noOpen}},
+		{long: "verbose", short: "v", value: boolFlag{&verbose}},
+		{long: "cpuprofile", value: stringFlag{&cpuProfile}},
+		{long: "memprofile", value: stringFlag{&memProfile}},
 	}, rawArgs)
 	if err != nil {
 		return err
@@ -335,27 +334,13 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 		}
 	}
 
-	var cpuProfFile *os.File
-	if strings.TrimSpace(cpuProfile) != "" {
-		expandedProf, err := schema.ExpandPath(cpuProfile)
-		if err != nil {
-			return fmt.Errorf("expand cpuprofile path: %w", err)
-		}
-		cpuProfFile, err = os.Create(expandedProf)
-		if err != nil {
-			return fmt.Errorf("create cpu profile %q: %w", expandedProf, err)
-		}
-		if err := pprof.StartCPUProfile(cpuProfFile); err != nil {
-			_ = cpuProfFile.Close()
-			return fmt.Errorf("start cpu profile: %w", err)
-		}
-		defer func() {
-			if cpuProfFile != nil {
-				pprof.StopCPUProfile()
-				_ = cpuProfFile.Close()
-			}
-		}()
+	stopProfiles, err := startProfiles(cpuProfile, memProfile)
+	if err != nil {
+		return err
 	}
+	defer func() {
+		_ = stopProfiles()
+	}()
 
 	cleanBase := schema.NormalizeBasePath(basePath)
 	archiveErr := func(idx int, err error) error {
@@ -382,116 +367,37 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 			return err
 		}
 		fmt.Fprintf(stdout, "[%d/%d] Loading %s...\n", idx+1, len(archivePaths), archivePath)
-		t0 := time.Now()
-		archive, err := schema.LoadArchive(ctx, archivePath)
-		if err != nil {
-			return archiveErr(idx, fmt.Errorf("load archive %s: %w", archivePath, err))
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		loadDur := time.Since(t0)
-
-		tCache := time.Now()
-		var citedFiles []string
-		if cacheMode != codecache.ModeNone {
-			citedFiles = citation.CollectCitedFiles(archive.Articles)
-		}
-		cacheRes, err := codecache.Ensure(ctx, codecache.Options{
-			GitHubURL:  archive.Manifest.GitHubURL,
-			CommitHash: archive.Manifest.CommitHash,
-			CacheRoot:  cacheRoot,
-			Mode:       cacheMode,
-			Refresh:    refresh,
-			CitedFiles: citedFiles,
-			Warn:       stderr,
-			Progress:   stdout,
-			Verbose:    verbose,
+		res, err := build.Wiki(ctx, build.WikiOptions{
+			ArchivePath: archivePath,
+			OutDir:      expandedOutDir,
+			Single:      single,
+			BasePath:    cleanBase,
+			CacheRoot:   cacheRoot,
+			CacheMode:   cacheMode,
+			Refresh:     refresh,
+			Verbose:     verbose,
+			Stdout:      stdout,
+			Stderr:      stderr,
 		})
 		if err != nil {
 			return archiveErr(idx, err)
 		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		cacheDur := time.Since(tCache)
 
-		targetDir := expandedOutDir
-		wikiBasePath := cleanBase
-		libraryURL := ""
-		relPath := ""
-		if !single {
-			relPath = archive.Manifest.Owner + "/" + archive.Manifest.Repo
-			targetDir = filepath.Join(expandedOutDir, archive.Manifest.Owner, archive.Manifest.Repo)
-			wikiBasePath = cleanBase + "/" + relPath
-			libraryURL = cleanBase + "/"
-		}
-
-		fmt.Fprintf(stdout, "  Generating site and Markdown layer for %s...\n", archive.Manifest.Title)
-		tModel := time.Now()
-		summary, err := model.Build(ctx, model.Options{
-			Archive: archive,
-			Cache:   cacheRes,
-			OutDir:  targetDir,
-			Refresh: refresh,
-		})
-		if err != nil {
-			return archiveErr(idx, fmt.Errorf("build model layer for %s: %w", archive.Manifest.Title, err))
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		modelDur := time.Since(tModel)
-
-		tSite := time.Now()
-		if err := site.Build(ctx, site.Options{
-			Archive:    archive,
-			Cache:      cacheRes,
-			OutDir:     targetDir,
-			BasePath:   wikiBasePath,
-			LibraryURL: libraryURL,
-			Refresh:    refresh,
-		}); err != nil {
-			return archiveErr(idx, fmt.Errorf("build human site for %s: %w", archive.Manifest.Title, err))
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		siteDur := time.Since(tSite)
-
-		if !single {
-			if err := site.WriteSiteMeta(targetDir, site.SiteMeta{
-				Owner:        archive.Manifest.Owner,
-				Repo:         archive.Manifest.Repo,
-				Title:        archive.Manifest.Title,
-				CommitHash:   archive.Manifest.CommitHash,
-				ShortCommit:  schema.ShortCommit(archive.Manifest.CommitHash),
-				GitHubURL:    archive.Manifest.GitHubURL,
-				DeepWikiURL:  archive.Manifest.DeepWikiURL,
-				ArticleCount: summary.ArticleCount,
-				SnippetCount: summary.SnippetCount,
-				CodeCache:    string(cacheRes.Mode),
-				CachedFiles:  summary.CachedFileCount,
-				RelPath:      relPath,
-			}); err != nil {
-				return archiveErr(idx, fmt.Errorf("write site metadata for %s: %w", archive.Manifest.Title, err))
-			}
-		}
-
-		fmt.Fprintf(stdout, "Built %s (%s) -> %s\n", archive.Manifest.Title, schema.ShortCommit(archive.Manifest.CommitHash), targetDir)
+		short := schema.ShortCommit(res.CommitHash)
+		fmt.Fprintf(stdout, "Built %s (%s) -> %s\n", res.Title, short, res.TargetDir)
 		fmt.Fprintf(stdout, "  Articles: %d | Snippets: %d | Code cache: %s (%d files)\n",
-			summary.ArticleCount, summary.SnippetCount, cacheRes.Mode, summary.CachedFileCount)
+			res.Summary.ArticleCount, res.Summary.SnippetCount, res.CacheMode, res.Summary.CachedFileCount)
 		if verbose {
 			fmt.Fprintf(stdout, "  Timings: load=%s cache=%s model=%s site=%s\n",
-				loadDur.Round(time.Millisecond), cacheDur.Round(time.Millisecond), modelDur.Round(time.Millisecond), siteDur.Round(time.Millisecond))
+				res.LoadDur.Round(time.Millisecond), res.CacheDur.Round(time.Millisecond), res.ModelDur.Round(time.Millisecond), res.SiteDur.Round(time.Millisecond))
 		}
-		if len(summary.MissingCitations) > 0 {
+		if len(res.Summary.MissingCitations) > 0 {
 			if verbose {
 				fmt.Fprintf(stderr, "warning: %d cited file(s) not found at commit %s\n",
-					len(summary.MissingCitations), schema.ShortCommit(archive.Manifest.CommitHash))
+					len(res.Summary.MissingCitations), short)
 			} else {
 				fmt.Fprintf(stderr, "warning: %d cited file(s) not found at commit %s (run with --verbose to list them)\n",
-					len(summary.MissingCitations), schema.ShortCommit(archive.Manifest.CommitHash))
+					len(res.Summary.MissingCitations), short)
 			}
 		}
 	}
@@ -516,30 +422,8 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 		fmt.Fprintf(stdout, "Updated library catalog (%d wiki(s)) -> %s\n", len(metas), expandedOutDir)
 	}
 
-	if cpuProfFile != nil {
-		pprof.StopCPUProfile()
-		if err := cpuProfFile.Close(); err != nil {
-			return fmt.Errorf("close cpu profile: %w", err)
-		}
-		cpuProfFile = nil
-	}
-	if strings.TrimSpace(memProfile) != "" {
-		expandedMem, err := schema.ExpandPath(memProfile)
-		if err != nil {
-			return fmt.Errorf("expand memprofile path: %w", err)
-		}
-		f, err := os.Create(expandedMem)
-		if err != nil {
-			return fmt.Errorf("create mem profile %q: %w", expandedMem, err)
-		}
-		runtime.GC()
-		if err := pprof.WriteHeapProfile(f); err != nil {
-			_ = f.Close()
-			return fmt.Errorf("write mem profile: %w", err)
-		}
-		if err := f.Close(); err != nil {
-			return fmt.Errorf("close mem profile: %w", err)
-		}
+	if err := stopProfiles(); err != nil {
+		return err
 	}
 
 	if serveNow {
@@ -553,6 +437,57 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 		})
 	}
 	return nil
+}
+
+func startProfiles(cpuProfile, memProfile string) (func() error, error) {
+	var cpuFile *os.File
+	if strings.TrimSpace(cpuProfile) != "" {
+		expanded, err := schema.ExpandPath(cpuProfile)
+		if err != nil {
+			return nil, fmt.Errorf("expand cpuprofile path: %w", err)
+		}
+		cpuFile, err = os.Create(expanded)
+		if err != nil {
+			return nil, fmt.Errorf("create cpu profile %q: %w", expanded, err)
+		}
+		if err := pprof.StartCPUProfile(cpuFile); err != nil {
+			_ = cpuFile.Close()
+			return nil, fmt.Errorf("start cpu profile: %w", err)
+		}
+	}
+
+	stopped := false
+	return func() error {
+		if stopped {
+			return nil
+		}
+		stopped = true
+		if cpuFile != nil {
+			pprof.StopCPUProfile()
+			if err := cpuFile.Close(); err != nil {
+				return fmt.Errorf("close cpu profile: %w", err)
+			}
+		}
+		if strings.TrimSpace(memProfile) != "" {
+			expanded, err := schema.ExpandPath(memProfile)
+			if err != nil {
+				return fmt.Errorf("expand memprofile path: %w", err)
+			}
+			f, err := os.Create(expanded)
+			if err != nil {
+				return fmt.Errorf("create mem profile %q: %w", expanded, err)
+			}
+			runtime.GC()
+			if err := pprof.WriteHeapProfile(f); err != nil {
+				_ = f.Close()
+				return fmt.Errorf("write mem profile: %w", err)
+			}
+			if err := f.Close(); err != nil {
+				return fmt.Errorf("close mem profile: %w", err)
+			}
+		}
+		return nil
+	}, nil
 }
 
 func discoverArchives(inputs []string, usedDefaultDir bool) ([]string, error) {
@@ -613,7 +548,7 @@ func discoverArchives(inputs []string, usedDefaultDir bool) ([]string, error) {
 func runClearCache(rawArgs []string, stdout, stderr io.Writer) error {
 	var cacheRoot string
 	positional, helpRequested, err := parseCommandFlags("clear-cache", []flagSpec{
-		{long: "cache-dir", kind: flagString, stringVal: &cacheRoot},
+		{long: "cache-dir", value: stringFlag{&cacheRoot}},
 	}, rawArgs)
 	if err != nil {
 		return err
@@ -659,9 +594,9 @@ func runServe(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 		noOpen bool
 	)
 	positional, helpRequested, err := parseCommandFlags("serve", []flagSpec{
-		{long: "host", kind: flagString, stringVal: &host},
-		{long: "port", kind: flagInt, intVal: &port},
-		{long: "no-open", kind: flagBool, boolVal: &noOpen},
+		{long: "host", value: stringFlag{&host}},
+		{long: "port", value: intFlag{&port}},
+		{long: "no-open", value: boolFlag{&noOpen}},
 	}, rawArgs)
 	if err != nil {
 		return err
@@ -694,22 +629,6 @@ func runServe(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 	})
 }
 
-func cleanBasePath(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" || s == "/" {
-		return ""
-	}
-	s = strings.ReplaceAll(s, "\\", "/")
-	if !strings.HasPrefix(s, "/") {
-		s = "/" + s
-	}
-	s = path.Clean(s)
-	if s == "/" || s == "." {
-		return ""
-	}
-	return strings.TrimRight(s, "/")
-}
-
 func hasLibraryCatalog(outDir string) bool {
 	for _, name := range []string{"index.html", "llms.txt"} {
 		if _, err := os.Stat(filepath.Join(outDir, name)); err == nil {
@@ -717,11 +636,4 @@ func hasLibraryCatalog(outDir string) bool {
 		}
 	}
 	return false
-}
-
-func schema.ShortCommit(h string) string {
-	if len(h) > 10 {
-		return h[:10]
-	}
-	return h
 }

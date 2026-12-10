@@ -155,7 +155,7 @@ func Build(ctx context.Context, opts Options) error {
 	if err != nil {
 		return fmt.Errorf("site: generate chroma css: %w", err)
 	}
-	if err := writeEmbeddedAssets(opts.OutDir, chromaCSS); err != nil {
+	if err := writeEmbeddedAssets(opts.OutDir, chromaCSS, nil); err != nil {
 		return fmt.Errorf("site: write embedded assets: %w", err)
 	}
 	if err := writeArchiveAssets(ctx, opts.OutDir, opts.Archive.Assets); err != nil {
@@ -163,11 +163,6 @@ func Build(ctx context.Context, opts Options) error {
 			return err
 		}
 		return fmt.Errorf("site: write archive assets: %w", err)
-	}
-
-	codeButtonText := "Code"
-	if hasCodeCache {
-		codeButtonText = "Code cached"
 	}
 
 	idToSlug := schema.BuildIDToSlugMap(manifest.TOC)
@@ -178,7 +173,20 @@ func Build(ctx context.Context, opts Options) error {
 
 	firstURL := basePath + "/wiki/" + flatTOC[0].Slug + "/"
 	codeURL := basePath + "/code/"
-	shortCommit := schema.ShortCommit(manifest.CommitHash)
+	basePage := pageBaseData{
+		SiteTitle:    manifest.Title,
+		Owner:        manifest.Owner,
+		Repo:         manifest.Repo,
+		CommitHash:   manifest.CommitHash,
+		ShortCommit:  schema.ShortCommit(manifest.CommitHash),
+		GitHubURL:    manifest.GitHubURL,
+		DeepWikiURL:  manifest.DeepWikiURL,
+		BasePath:     basePath,
+		LibraryURL:   opts.LibraryURL,
+		FirstURL:     firstURL,
+		CodeURL:      codeURL,
+		HasCodeCache: hasCodeCache,
+	}
 
 	if err := ctx.Err(); err != nil {
 		return err
@@ -242,10 +250,12 @@ func Build(ctx context.Context, opts Options) error {
 					}
 				}
 				node := flatTOC[idx]
-				rawMD := opts.Archive.Articles[node.Slug]
-				bodyMD, sourcesMD := citation.ExtractRelevantSourceFiles(rawMD)
+				art := opts.ParsedArticles[node.Slug]
+				if art == nil {
+					art = citation.ParseArticle(opts.Archive.Articles[node.Slug])
+				}
 				var cited []string
-				renderedHTML, headings, plainText, err := renderArticleMarkdown(bodyMD, basePath, idToSlug, slugSet, &cited)
+				renderedHTML, headings, plainText, err := renderArticleMarkdown(art.Body, art.BodySpans, basePath, idToSlug, slugSet, &cited)
 				if err != nil {
 					errMu.Lock()
 					if firstErr == nil {
@@ -255,8 +265,8 @@ func Build(ctx context.Context, opts Options) error {
 					return
 				}
 				var sourcesHTML string
-				if sourcesMD != "" {
-					sourcesHTML, _, _, err = renderArticleMarkdown(sourcesMD, basePath, idToSlug, slugSet, &cited)
+				if art.Sources != "" {
+					sourcesHTML, _, _, err = renderArticleMarkdown(art.Sources, art.SourcesSpans, basePath, idToSlug, slugSet, &cited)
 					if err != nil {
 						errMu.Lock()
 						if firstErr == nil {
@@ -268,24 +278,11 @@ func Build(ctx context.Context, opts Options) error {
 				}
 				articleCited[idx] = cited
 
+				pageBase := basePage
+				pageBase.PageTitle = node.Title
+				pageBase.TOCHTML = renderTOCHTML(tocTree, node.Slug)
 				data := articlePageData{
-					pageBaseData: pageBaseData{
-						SiteTitle:      manifest.Title,
-						PageTitle:      node.Title,
-						Owner:          manifest.Owner,
-						Repo:           manifest.Repo,
-						CommitHash:     manifest.CommitHash,
-						ShortCommit:    shortCommit,
-						GitHubURL:      manifest.GitHubURL,
-						DeepWikiURL:    manifest.DeepWikiURL,
-						BasePath:       basePath,
-						LibraryURL:     opts.LibraryURL,
-						FirstURL:       firstURL,
-						CodeURL:        codeURL,
-						HasCodeCache:   hasCodeCache,
-						CodeButtonText: codeButtonText,
-						TOCHTML:        renderTOCHTML(tocTree, node.Slug),
-					},
+					pageBaseData: pageBase,
 					ArticleTitle: node.Title,
 					ArticleSlug:  node.Slug,
 					ContentHTML:  template.HTML(renderedHTML),
@@ -366,24 +363,11 @@ func Build(ctx context.Context, opts Options) error {
 		}
 	}
 
+	codeBase := basePage
+	codeBase.PageTitle = "Code"
+	codeBase.TOCHTML = renderTOCHTML(tocTree, "")
 	codeData := codePageData{
-		pageBaseData: pageBaseData{
-			SiteTitle:      manifest.Title,
-			PageTitle:      "Code",
-			Owner:          manifest.Owner,
-			Repo:           manifest.Repo,
-			CommitHash:     manifest.CommitHash,
-			ShortCommit:    shortCommit,
-			GitHubURL:      manifest.GitHubURL,
-			DeepWikiURL:    manifest.DeepWikiURL,
-			BasePath:       basePath,
-			LibraryURL:     opts.LibraryURL,
-			FirstURL:       firstURL,
-			CodeURL:        codeURL,
-			HasCodeCache:   hasCodeCache,
-			CodeButtonText: codeButtonText,
-			TOCHTML:        renderTOCHTML(tocTree, ""),
-		},
+		pageBaseData:     codeBase,
 		CacheMode:        cacheMode,
 		FilesCount:       len(codeSummaries),
 		CitedFilesCount:  len(citedFiles),
@@ -399,8 +383,8 @@ func Build(ctx context.Context, opts Options) error {
 		return err
 	}
 	if marker.ArchiveFingerprint != "" {
-		if markerBytes, err := json.Marshal(marker); err == nil {
-			_ = os.WriteFile(filepath.Join(opts.OutDir, siteCacheMarkerName), markerBytes, 0o644)
+		if err := writeJSONFile(filepath.Join(opts.OutDir, siteCacheMarkerName), marker); err != nil {
+			return fmt.Errorf("site: write cache marker: %w", err)
 		}
 	}
 
@@ -459,62 +443,17 @@ var markdownEnginePool = sync.Pool{
 	},
 }
 
-type citePlaceholder struct {
+const citeLinkPrefix = "dw-cite:"
+
+type citeReplacement struct {
 	html  string
 	label string
 }
 
-const (
-	citeTokenStart = '\x1e'
-	citeTokenEnd   = '\x1f'
-)
-
-func expandCitePlaceholders(s string, cites []citePlaceholder, useHTML bool) string {
-	if len(cites) == 0 || strings.IndexByte(s, citeTokenStart) == -1 {
-		return s
-	}
-	var b strings.Builder
-	if useHTML {
-		b.Grow(len(s) + len(cites)*96)
-	} else {
-		b.Grow(len(s) + len(cites)*16)
-	}
-	i := 0
-	for i < len(s) {
-		rel := strings.IndexByte(s[i:], citeTokenStart)
-		if rel == -1 {
-			b.WriteString(s[i:])
-			break
-		}
-		start := i + rel
-		b.WriteString(s[i:start])
-		endRel := strings.IndexByte(s[start+1:], citeTokenEnd)
-		if endRel == -1 {
-			b.WriteString(s[start:])
-			break
-		}
-		end := start + 1 + endRel
-		idx, err := strconv.Atoi(s[start+1 : end])
-		if err != nil || idx < 0 || idx >= len(cites) {
-			b.WriteString(s[start : end+1])
-			i = end + 1
-			continue
-		}
-		if useHTML {
-			b.WriteString(cites[idx].html)
-		} else {
-			b.WriteString(cites[idx].label)
-		}
-		i = end + 1
-	}
-	return b.String()
-}
-
-func renderArticleMarkdown(md, basePath string, idToSlug map[string]string, slugSet map[string]bool, citedOut *[]string) (string, []headingItem, string, error) {
-	usePlaceholders := strings.IndexByte(md, citeTokenStart) == -1 && strings.IndexByte(md, citeTokenEnd) == -1
-	var cites []citePlaceholder
+func renderArticleMarkdown(md string, spans []citation.Span, basePath string, idToSlug map[string]string, slugSet map[string]bool, citedOut *[]string) (string, []headingItem, string, error) {
+	var cites []citeReplacement
 	escBasePath := html.EscapeString(basePath)
-	rewritten := citation.RewriteMarkdown(md, func(c citation.Citation) string {
+	addCite := func(c citation.Citation) string {
 		if citedOut != nil {
 			*citedOut = append(*citedOut, c.Path)
 		}
@@ -528,12 +467,9 @@ func renderArticleMarkdown(md, basePath string, idToSlug map[string]string, slug
 					label = candidate
 				}
 				rendered = `<a class="dw-article-link" href="` + escBasePath + `/wiki/` + html.EscapeString(candidate) + `/">` + html.EscapeString(label) + `</a>`
-				if usePlaceholders {
-					idx := len(cites)
-					cites = append(cites, citePlaceholder{html: rendered, label: label})
-					return string(citeTokenStart) + strconv.Itoa(idx) + string(citeTokenEnd)
-				}
-				return rendered
+				idx := len(cites)
+				cites = append(cites, citeReplacement{html: rendered, label: label})
+				return "[](" + citeLinkPrefix + strconv.Itoa(idx) + ")"
 			}
 		}
 		label = c.Label
@@ -555,12 +491,23 @@ func renderArticleMarkdown(md, basePath string, idToSlug map[string]string, slug
 		} else {
 			rendered = `<a class="dw-cite" href="` + html.EscapeString(href) + `" data-path="` + escPath + `">` + escLabel + `</a>`
 		}
-		if usePlaceholders {
-			idx := len(cites)
-			cites = append(cites, citePlaceholder{html: rendered, label: label})
-			return string(citeTokenStart) + strconv.Itoa(idx) + string(citeTokenEnd)
+		idx := len(cites)
+		cites = append(cites, citeReplacement{html: rendered, label: label})
+		return "[](" + citeLinkPrefix + strconv.Itoa(idx) + ")"
+	}
+
+	rewritten := citation.RewriteSpans(md, spans, func(sp citation.Span) (string, bool) {
+		if len(sp.Citations) == 0 {
+			return "", false
 		}
-		return rendered
+		if len(sp.Citations) == 1 {
+			return addCite(sp.Citations[0]), true
+		}
+		parts := make([]string, len(sp.Citations))
+		for i, c := range sp.Citations {
+			parts[i] = addCite(c)
+		}
+		return strings.Join(parts, " "), true
 	})
 
 	eng := markdownEnginePool.Get().(*articleMarkdownEngine)
@@ -573,6 +520,12 @@ func renderArticleMarkdown(md, basePath string, idToSlug map[string]string, slug
 	var headings []headingItem
 	var plainBuf strings.Builder
 	plainBuf.Grow(len(src) / 2)
+
+	type linkSwap struct {
+		link *ast.Link
+		cit  *citationNode
+	}
+	var swaps []linkSwap
 
 	_ = ast.Walk(doc, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
 		if !entering {
@@ -589,7 +542,7 @@ func renderArticleMarkdown(md, basePath string, idToSlug map[string]string, slug
 				case string:
 					idStr = t
 				}
-				headingText := strings.TrimSpace(expandCitePlaceholders(extractNodeText(v, src), cites, false))
+				headingText := strings.TrimSpace(extractNodeText(v, src, cites))
 				if idStr != "" && headingText != "" {
 					headings = append(headings, headingItem{
 						Level: v.Level,
@@ -600,6 +553,17 @@ func renderArticleMarkdown(md, basePath string, idToSlug map[string]string, slug
 			}
 		case *ast.Link:
 			dest := string(v.Destination)
+			if idxStr, ok := strings.CutPrefix(dest, citeLinkPrefix); ok {
+				if idx, err := strconv.Atoi(idxStr); err == nil && idx >= 0 && idx < len(cites) {
+					plainBuf.WriteString(cites[idx].label)
+					plainBuf.WriteByte(' ')
+					swaps = append(swaps, linkSwap{
+						link: v,
+						cit:  &citationNode{html: cites[idx].html, label: cites[idx].label},
+					})
+					return ast.WalkSkipChildren, nil
+				}
+			}
 			if strings.HasPrefix(dest, "#") {
 				if slug, ok := idToSlug[dest[1:]]; ok {
 					v.Destination = []byte(basePath + "/wiki/" + slug + "/")
@@ -625,39 +589,52 @@ func renderArticleMarkdown(md, basePath string, idToSlug map[string]string, slug
 			plainBuf.Write(seg.Value(src))
 			plainBuf.WriteByte(' ')
 		case *ast.CodeSpan:
-			plainBuf.WriteString(extractNodeText(v, src))
+			plainBuf.WriteString(extractNodeText(v, src, cites))
 			plainBuf.WriteByte(' ')
 		}
 		return ast.WalkContinue, nil
 	})
+
+	for _, sw := range swaps {
+		if p := sw.link.Parent(); p != nil {
+			p.ReplaceChild(p, sw.link, sw.cit)
+		}
+	}
 
 	eng.htmlBuf.Reset()
 	if err := eng.md.Renderer().Render(&eng.htmlBuf, src, doc); err != nil {
 		return "", nil, "", err
 	}
 
-	// Expand citation placeholders and rewrite any raw HTML src="../assets/..." or href="../assets/..."
-	htmlStr := expandCitePlaceholders(eng.htmlBuf.String(), cites, true)
+	// Rewrite any raw HTML src="../assets/..." or href="../assets/..."
+	htmlStr := eng.htmlBuf.String()
 	if strings.Contains(htmlStr, "../assets/") {
 		assetPrefix := basePath + "/assets/"
 		htmlStr = strings.ReplaceAll(htmlStr, `src="../assets/`, `src="`+assetPrefix)
 		htmlStr = strings.ReplaceAll(htmlStr, `href="../assets/`, `href="`+assetPrefix)
 	}
 
-	plainStr := expandCitePlaceholders(plainBuf.String(), cites, false)
-	return htmlStr, headings, collapseWhitespace(plainStr), nil
+	return htmlStr, headings, collapseWhitespace(plainBuf.String()), nil
 }
 
-func extractNodeText(n ast.Node, src []byte) string {
+func extractNodeText(n ast.Node, src []byte, cites []citeReplacement) string {
 	var b strings.Builder
 	_ = ast.Walk(n, func(cur ast.Node, entering bool) (ast.WalkStatus, error) {
 		if !entering {
 			return ast.WalkContinue, nil
 		}
-		if t, ok := cur.(*ast.Text); ok {
-			b.Write(t.Segment.Value(src))
-			if t.SoftLineBreak() {
+		switch v := cur.(type) {
+		case *ast.Text:
+			b.Write(v.Segment.Value(src))
+			if v.SoftLineBreak() {
 				b.WriteByte(' ')
+			}
+		case *ast.Link:
+			if idxStr, ok := strings.CutPrefix(string(v.Destination), citeLinkPrefix); ok {
+				if idx, err := strconv.Atoi(idxStr); err == nil && idx >= 0 && idx < len(cites) {
+					b.WriteString(cites[idx].label)
+					return ast.WalkSkipChildren, nil
+				}
 			}
 		}
 		return ast.WalkContinue, nil

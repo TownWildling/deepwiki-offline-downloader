@@ -717,67 +717,6 @@ func scanLine(line, contextFile string, onMatch func([]Citation) string, rewrite
 	return out.String()
 }
 
-func scanLineDual(line, contextFile string, onMatch func([]Citation) (string, string)) (string, string) {
-	var outA, outB strings.Builder
-	copied := 0
-	matched := false
-
-	i := 0
-	for i < len(line) {
-		if line[i] == '`' {
-			ticks := 0
-			for i+ticks < len(line) && line[i+ticks] == '`' {
-				ticks++
-			}
-			closeIdx := findClosingBackticks(line, i+ticks, ticks)
-			if closeIdx != -1 {
-				i = closeIdx + ticks
-				continue
-			}
-			i += ticks
-			continue
-		}
-
-		if line[i] == '!' && i+1 < len(line) && line[i+1] == '[' {
-			i += 2
-			continue
-		}
-
-		if line[i] == '[' {
-			label, href, end, ok := parseMarkdownLink(line, i)
-			if ok {
-				raw := line[i:end]
-				if cits := parseLinkCitation(raw, label, href, contextFile); len(cits) > 0 {
-					ra, rb := onMatch(cits)
-					if !matched {
-						outA.Grow(len(line) + len(ra))
-						outB.Grow(len(line) + len(rb))
-						matched = true
-					}
-					seg := line[copied:i]
-					outA.WriteString(seg)
-					outA.WriteString(ra)
-					outB.WriteString(seg)
-					outB.WriteString(rb)
-					copied = end
-					i = end
-					continue
-				}
-			}
-		}
-
-		i++
-	}
-
-	if !matched {
-		return line, line
-	}
-	rest := line[copied:]
-	outA.WriteString(rest)
-	outB.WriteString(rest)
-	return outA.String(), outB.String()
-}
-
 func findClosingBackticks(s string, start, count int) int {
 	i := start
 	for i < len(s) {

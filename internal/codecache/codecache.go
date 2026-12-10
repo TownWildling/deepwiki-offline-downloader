@@ -420,13 +420,6 @@ func runGit(ctx context.Context, gitBin, dir string, gitOut io.Writer, args ...s
 	return nil
 }
 
-func schema.ShortCommit(h string) string {
-	if len(h) > 10 {
-		return h[:10]
-	}
-	return h
-}
-
 func sparsePatterns(citedFiles []string) []string {
 	patterns := make([]string, len(citedFiles))
 	for i, f := range citedFiles {

@@ -72,7 +72,7 @@ func writeSnippets(
 			srcPath := filepath.Join(cache.CacheDir, filepath.FromSlash(g.path))
 			data, err := os.ReadFile(srcPath)
 			if err != nil {
-				if [invalid URL](err, os.ErrNotExist) {
+				if errors.Is(err, os.ErrNotExist) {
 					missing = true
 					missingMu.Lock()
 					missingSet[g.path] = struct{}{}
@@ -98,7 +98,7 @@ func writeSnippets(
 			default:
 				content = renderSnippetFromLines(manifest, s, lines)
 			}
-			outPath := filepath.Join(g.dir, fmt.Sprintf("L%d-L%[invalid URL]", s.StartLine, s.EndLine))
+			outPath := filepath.Join(g.dir, fmt.Sprintf("L%d-L%d.md", s.StartLine, s.EndLine))
 			if err := os.WriteFile(outPath, []byte(content), 0o644); err != nil {
 				return fmt.Errorf("model: write snippet %s L%d-L%d: %w", s.Path, s.StartLine, s.EndLine, err)
 			}
@@ -246,7 +246,7 @@ func langFromPath(p string) string {
 	case "Makefile":
 		return "makefile"
 	}
-	switch [invalid URL]Lower(path.Ext(base)) {
+	switch strings.ToLower(path.Ext(base)) {
 	case ".go":
 		return "go"
 	case ".dart":
