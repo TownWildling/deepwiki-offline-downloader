@@ -29,8 +29,14 @@ bash scripts/build-all.sh
 
 - Do not commit personal paths, usernames, emails, tokens, or private repository names.
 - Use `sindresorhus/awesome` for documentation examples and test fixtures.
-- Tag releases with component prefixes: `builder/vX.Y.Z` and `extractor/vX.Y.Z`.
-- Keep `version` in `cmd/deepwiki-site/main.go` and `@version` in `extractor/deepwiki-extractor.user.js` aligned with release tags.
+- A version bump is a release. Complete steps 1 to 5. Do not stop after the version commit.
+  1. Set the version only for the component that you release.
+  2. For the builder, set `version` in `cmd/deepwiki-site/main.go`.
+  3. For the extractor, set `@version` in `extractor/deepwiki-extractor.user.js`.
+  4. Commit that file change.
+  5. Create a Git tag on that commit. Use the name `builder/vX.Y.Z` or `extractor/vX.Y.Z`. The tag name must match the new version string.
+  6. Push the commit and the tag only if the user asks.
+- A push of a `builder/v*` tag starts the Release Builder workflow.
 - Keep the Git repository in SHA-1 format when you rewrite history.
 
 ## Writing and code rules
