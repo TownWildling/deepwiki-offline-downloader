@@ -291,27 +291,31 @@ func ExtractRelevantSourceFiles(md string) (body string, sourcesBlock string) {
 // ParseMarkdown extracts all code citations outside fenced code blocks and inline code spans.
 // Multi-range citations (such as [file.dart:10-20,30-45]()) expand into individual Citation items.
 func ParseMarkdown(md string) []Citation {
+	spans := scanSpans(md)
 	var out []Citation
-	scanMarkdown(md, func(cits []Citation) string {
-		out = append(out, cits...)
-		return ""
-	}, false)
+	for _, sp := range spans {
+		out = append(out, sp.Citations...)
+	}
 	return out
 }
 
 // RewriteMarkdown replaces all code citations outside fenced code blocks and inline code spans.
 // Multi-range citations are replaced with each expanded citation's rewritten output joined by a space.
 func RewriteMarkdown(md string, fn func(c Citation) string) string {
-	return scanMarkdown(md, func(cits []Citation) string {
-		if len(cits) == 1 {
-			return fn(cits[0])
+	spans := scanSpans(md)
+	return RewriteSpans(md, spans, func(sp Span) (string, bool) {
+		if len(sp.Citations) == 0 {
+			return "", false
 		}
-		parts := make([]string, len(cits))
-		for i, c := range cits {
+		if len(sp.Citations) == 1 {
+			return fn(sp.Citations[0]), true
+		}
+		parts := make([]string, len(sp.Citations))
+		for i, c := range sp.Citations {
 			parts[i] = fn(c)
 		}
-		return strings.Join(parts, " ")
-	}, true)
+		return strings.Join(parts, " "), true
+	})
 }
 
 // CollectCitedFiles returns a sorted, deduplicated list of repo-relative file paths
@@ -381,99 +385,23 @@ func scanSpans(md string) []Span {
 	scanLinesWithContext(md, func(line, nl, contextFile string, inFence bool) {
 		lineOffset := offset
 		offset += len(line) + len(nl)
-		if inFence || strings.IndexByte(line, '[') == -1 {
+		if inFence {
 			return
 		}
-		i := 0
-		for i < len(line) {
-			if line[i] == '`' {
-				ticks := 0
-				for i+ticks < len(line) && line[i+ticks] == '`' {
-					ticks++
-				}
-				closeIdx := findClosingBackticks(line, i+ticks, ticks)
-				if closeIdx != -1 {
-					i = closeIdx + ticks
-					continue
-				}
-				i += ticks
-				continue
-			}
-			if line[i] == '!' && i+1 < len(line) && line[i+1] == '[' {
-				i += 2
-				continue
-			}
-			if line[i] == '[' {
-				label, href, end, ok := parseMarkdownLink(line, i)
-				if ok {
-					raw := line[i:end]
-					if cits := parseLinkCitation(raw, label, href, contextFile); len(cits) > 0 {
-						spans = append(spans, Span{
-							Start:     lineOffset + i,
-							End:       lineOffset + end,
-							Citations: cits,
-						})
-						i = end
-						continue
-					}
-					trimmedHref := strings.TrimSpace(href)
-					if strings.HasPrefix(trimmedHref, "#") && len(trimmedHref) > 1 {
-						spans = append(spans, Span{
-							Start:     lineOffset + i,
-							End:       lineOffset + end,
-							Label:     label,
-							SectionID: trimmedHref[1:],
-						})
-						i = end
-						continue
-					}
-				}
-			}
-			i++
+		isSrc := isSourcesLine(strings.TrimSpace(strings.TrimSuffix(line, "\r")))
+		if !isSrc && strings.IndexByte(line, '[') == -1 && strings.IndexByte(line, ':') == -1 {
+			return
 		}
+		spans = append(spans, scanLineSpans(line, lineOffset, contextFile, isSrc, true)...)
 	})
 	return spans
-}
-
-func scanMarkdown(md string, onMatch func([]Citation) string, rewrite bool) string {
-	var out strings.Builder
-	if rewrite {
-		out.Grow(len(md))
-	}
-
-	scanLinesWithContext(md, func(line, nl, contextFile string, inFence bool) {
-		if inFence {
-			if rewrite {
-				out.WriteString(line)
-				out.WriteString(nl)
-			}
-			return
-		}
-		if strings.IndexByte(line, '[') == -1 {
-			if rewrite {
-				out.WriteString(line)
-				out.WriteString(nl)
-			}
-			return
-		}
-		rewrittenLine := scanLine(line, contextFile, onMatch, rewrite)
-		if rewrite {
-			out.WriteString(rewrittenLine)
-			out.WriteString(nl)
-		}
-	})
-
-	if rewrite {
-		return out.String()
-	}
-	return ""
 }
 
 func scanLinesWithContext(md string, visit func(line, nl, contextFile string, inFence bool)) {
 	var fenceChar byte
 	var fenceLen int
 
-	if !strings.Contains(md, "Sources:") {
+	if !strings.Contains(md, "Source") {
 		i := 0
 		for i < len(md) {
 			lineEnd := strings.IndexByte(md[i:], '\n')
@@ -550,6 +478,17 @@ func splitLinesKeepNL(md string) []mdLine {
 	return lines
 }
 
+func isSourcesLine(trimmed string) bool {
+	if strings.HasPrefix(trimmed, "**") {
+		s := trimmed[2:]
+		return strings.HasPrefix(s, "Sources**:") ||
+			strings.HasPrefix(s, "Sources:**") ||
+			strings.HasPrefix(s, "Source**:") ||
+			strings.HasPrefix(s, "Source:**")
+	}
+	return strings.HasPrefix(trimmed, "Sources:") || strings.HasPrefix(trimmed, "Source:")
+}
+
 // computeBareLineContextFiles maps each line inside a heading/Sources block to its
 // unambiguous source file when the closing Sources: line references exactly one file.
 func computeBareLineContextFiles(lines []mdLine) []string {
@@ -558,7 +497,8 @@ func computeBareLineContextFiles(lines []mdLine) []string {
 	var fenceLen int
 	blockStart := 0
 
-	for idx, entry := range lines {
+	for idx := 0; idx < len(lines); idx++ {
+		entry := lines[idx]
 		trimmedCR := strings.TrimSuffix(entry.text, "\r")
 		if fenceChar != 0 {
 			if isClosingFence(trimmedCR, fenceChar, fenceLen) {
@@ -578,24 +518,47 @@ func computeBareLineContextFiles(lines []mdLine) []string {
 			blockStart = idx + 1
 			continue
 		}
-		if strings.HasPrefix(trimmed, "Sources:") {
+		if isSourcesLine(trimmed) {
 			var paths []string
 			seen := make(map[string]struct{})
-			scanLine(entry.text, "", func(cits []Citation) string {
-				for _, c := range cits {
-					if _, ok := seen[c.Path]; !ok {
-						seen[c.Path] = struct{}{}
-						paths = append(paths, c.Path)
+			collect := func(line string) int {
+				spans := scanLineSpans(line, 0, "", true, false)
+				count := 0
+				for _, sp := range spans {
+					for _, c := range sp.Citations {
+						count++
+						if _, ok := seen[c.Path]; !ok {
+							seen[c.Path] = struct{}{}
+							paths = append(paths, c.Path)
+						}
 					}
 				}
-				return ""
-			}, false)
+				return count
+			}
+			lastIdx := idx
+			if collect(entry.text) == 0 {
+				for k := idx + 1; k < len(lines); k++ {
+					nextCR := strings.TrimSuffix(lines[k].text, "\r")
+					nextTrimmed := strings.TrimSpace(nextCR)
+					if nextTrimmed == "" || isATXHeading(nextTrimmed) || isSourcesLine(nextTrimmed) {
+						break
+					}
+					if _, n := openingFence(nextCR); n > 0 {
+						break
+					}
+					if collect(lines[k].text) == 0 {
+						break
+					}
+					lastIdx = k
+				}
+			}
 			if len(paths) == 1 {
 				for j := blockStart; j < idx; j++ {
 					ctx[j] = paths[0]
 				}
 			}
-			blockStart = idx + 1
+			idx = lastIdx
+			blockStart = lastIdx + 1
 		}
 	}
 	return ctx
@@ -655,14 +618,12 @@ func isClosingFence(line string, ch byte, minLen int) bool {
 	return strings.TrimSpace(rest[n:]) == ""
 }
 
-func scanLine(line, contextFile string, onMatch func([]Citation) string, rewrite bool) string {
-	var out strings.Builder
-	copied := 0
-	matched := false
-
+func scanLineSpans(line string, lineOffset int, contextFile string, isSrc, includeSectionLinks bool) []Span {
+	var spans []Span
 	i := 0
 	for i < len(line) {
-		// Skip inline code spans (`...`).
+		// Inline code spans (`...`): match backtick-wrapped path:range citations
+		// (and file-only paths on Sources: lines), otherwise skip.
 		if line[i] == '`' {
 			ticks := 0
 			for i+ticks < len(line) && line[i+ticks] == '`' {
@@ -670,7 +631,19 @@ func scanLine(line, contextFile string, onMatch func([]Citation) string, rewrite
 			}
 			closeIdx := findClosingBackticks(line, i+ticks, ticks)
 			if closeIdx != -1 {
-				i = closeIdx + ticks
+				end := closeIdx + ticks
+				if ticks == 1 {
+					inner := line[i+1 : closeIdx]
+					raw := line[i:end]
+					if cits := parseInlineTextCitation(raw, inner, isSrc); len(cits) > 0 {
+						spans = append(spans, Span{
+							Start:     lineOffset + i,
+							End:       lineOffset + end,
+							Citations: cits,
+						})
+					}
+				}
+				i = end
 				continue
 			}
 			i += ticks
@@ -688,33 +661,198 @@ func scanLine(line, contextFile string, onMatch func([]Citation) string, rewrite
 			if ok {
 				raw := line[i:end]
 				if cits := parseLinkCitation(raw, label, href, contextFile); len(cits) > 0 {
-					repl := onMatch(cits)
-					if rewrite {
-						if !matched {
-							out.Grow(len(line) + len(repl))
-							matched = true
-						}
-						out.WriteString(line[copied:i])
-						out.WriteString(repl)
-						copied = end
+					spans = append(spans, Span{
+						Start:     lineOffset + i,
+						End:       lineOffset + end,
+						Citations: cits,
+					})
+					i = end
+					continue
+				}
+				if includeSectionLinks {
+					trimmedHref := strings.TrimSpace(href)
+					if strings.HasPrefix(trimmedHref, "#") && len(trimmedHref) > 1 {
+						spans = append(spans, Span{
+							Start:     lineOffset + i,
+							End:       lineOffset + end,
+							Label:     label,
+							SectionID: trimmedHref[1:],
+						})
+						i = end
+						continue
 					}
+				}
+				i = end
+				continue
+			}
+			// Bracketed path:range without parentheses, e.g. [src/a.ts:15-99].
+			if inner, end, ok := parseBareBracket(line, i); ok {
+				raw := line[i:end]
+				if cits := parseInlineTextCitation(raw, inner, false); len(cits) > 0 {
+					spans = append(spans, Span{
+						Start:     lineOffset + i,
+						End:       lineOffset + end,
+						Citations: cits,
+					})
 					i = end
 					continue
 				}
 			}
 		}
 
+		// Skip URLs so host:port segments are never matched as plain path:range citations.
+		if (i == 0 || isPlainCiteBoundaryBefore(line[i-1])) && isURLPrefix(line[i:]) {
+			for i < len(line) && !isURLStopByte(line[i]) {
+				i++
+			}
+			continue
+		}
+
+		// Plain-text path:range token (e.g. readme.md:1-1191 on Sources: lines or table cells).
+		if (i == 0 || isPlainCiteBoundaryBefore(line[i-1])) && isPlainCiteChar(line[i]) {
+			j := i
+			for j < len(line) && isPlainCiteChar(line[j]) {
+				j++
+			}
+			tokEnd := j
+			for tokEnd > i && (line[tokEnd-1] == ',' || line[tokEnd-1] == '.' || line[tokEnd-1] == ':' || line[tokEnd-1] == '-') {
+				tokEnd--
+			}
+			if tokEnd > i {
+				tok := line[i:tokEnd]
+				if cits := parseInlineTextCitation(tok, tok, false); len(cits) > 0 {
+					spans = append(spans, Span{
+						Start:     lineOffset + i,
+						End:       lineOffset + tokEnd,
+						Citations: cits,
+					})
+					i = tokEnd
+					continue
+				}
+			}
+			i = j
+			continue
+		}
+
 		i++
 	}
+	return spans
+}
 
-	if !rewrite {
-		return ""
+func parseBareBracket(line string, start int) (inner string, end int, ok bool) {
+	closeBracket := -1
+	for j := start + 1; j < len(line); j++ {
+		if line[j] == '[' {
+			return "", 0, false
+		}
+		if line[j] == ']' {
+			closeBracket = j
+			break
+		}
 	}
-	if !matched {
-		return line
+	if closeBracket == -1 {
+		return "", 0, false
 	}
-	out.WriteString(line[copied:])
-	return out.String()
+	if closeBracket+1 < len(line) {
+		next := line[closeBracket+1]
+		if next == '(' || next == '[' || next == ':' {
+			return "", 0, false
+		}
+	}
+	return line[start+1 : closeBracket], closeBracket + 1, true
+}
+
+func parseInlineTextCitation(raw, text string, allowFileOnly bool) []Citation {
+	s := strings.TrimSpace(text)
+	if s == "" || isExcludedHref(s) || strings.ContainsAny(s, " \t\r\n[]()") {
+		return nil
+	}
+	if colonIdx := strings.LastIndexByte(s, ':'); colonIdx > 0 {
+		pathPart := s[:colonIdx]
+		rangePart := s[colonIdx+1:]
+		if strings.ContainsRune(pathPart, ':') {
+			return nil
+		}
+		if ranges, ok := parseLineRanges(rangePart); ok {
+			cleaned, ok := normalizeRepoPath(pathPart)
+			if !ok || !looksLikeRepoFilePath(cleaned) || !hasASCIILetter(cleaned) {
+				return nil
+			}
+			out := make([]Citation, 0, len(ranges))
+			for _, r := range ranges {
+				itemLabel := cleaned + ":" + strconv.Itoa(r.start)
+				if r.end != r.start {
+					itemLabel += "-" + strconv.Itoa(r.end)
+				}
+				out = append(out, Citation{
+					Raw:       raw,
+					Label:     itemLabel,
+					Path:      cleaned,
+					StartLine: r.start,
+					EndLine:   r.end,
+					Kind:      KindRange,
+				})
+			}
+			return out
+		}
+		return nil
+	}
+	if !allowFileOnly {
+		return nil
+	}
+	cleaned, ok := normalizeRepoPath(s)
+	if !ok || !looksLikeRepoFilePath(cleaned) || !hasASCIILetter(cleaned) {
+		return nil
+	}
+	return []Citation{{
+		Raw:   raw,
+		Label: cleaned,
+		Path:  cleaned,
+		Kind:  KindFile,
+	}}
+}
+
+func hasASCIILetter(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if (s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') {
+			return true
+		}
+	}
+	return false
+}
+
+func isPlainCiteBoundaryBefore(b byte) bool {
+	switch b {
+	case ' ', '\t', '|', '(', ',', ';', '*', '_', '>':
+		return true
+	}
+	return false
+}
+
+func isPlainCiteChar(b byte) bool {
+	if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+		return true
+	}
+	switch b {
+	case '_', '.', '/', '-', ':', ',':
+		return true
+	}
+	return false
+}
+
+func isURLPrefix(s string) bool {
+	return hasPrefixFoldASCII(s, "http://") ||
+		hasPrefixFoldASCII(s, "https://") ||
+		hasPrefixFoldASCII(s, "mailto:") ||
+		hasPrefixFoldASCII(s, "ftp://")
+}
+
+func isURLStopByte(b byte) bool {
+	switch b {
+	case ' ', '\t', '\r', '\n', ')', ']', '>', '|':
+		return true
+	}
+	return false
 }
 
 func findClosingBackticks(s string, start, count int) int {
@@ -986,8 +1124,8 @@ func looksLikeRepoFilePath(p string) bool {
 	if strings.Contains(p, "/") || strings.Contains(p, ".") {
 		return true
 	}
-	switch p {
-	case "Makefile", "Dockerfile", "LICENSE", "README", "Jenkinsfile", "Procfile", "Vagrantfile", "Gemfile", "Rakefile":
+	switch strings.ToLower(p) {
+	case "makefile", "dockerfile", "license", "readme", "jenkinsfile", "procfile", "vagrantfile", "gemfile", "rakefile":
 		return true
 	}
 	return false

@@ -232,3 +232,105 @@ func TestExtractRelevantSourceFiles(t *testing.T) {
 		t.Fatalf("unicode sources mismatch:\n%s", uSources)
 	}
 }
+
+func TestUnlinkedAndAlternativeCitationShapes(t *testing.T) {
+	md := "## Overview\n\n" +
+		"Table cell plain | Major Categories | 20+ | readme.md:93-121 |\n" +
+		"Table cell backtick | Duplicate | `create-list.md:4` |\n" +
+		"Bracketed without parens [src/vs/base/common/oauth.ts:15-99].\n" +
+		"Inline code filename only `readme.md` should not link.\n" +
+		"URL https://example.com:8080/path should not link.\n\n" +
+		"**Sources**: readme.md:1-1191, contributing.md:1-31, license:1-121, High-level diagrams\n\n" +
+		"Sources: `src/a.ts:10-20`, `.github/CODEOWNERS`\n\n" +
+		"Sources: No authentication implementation files were included in the available excerpts.\n\n" +
+		"## Multiline\n\n" +
+		"Bare [15]() in multiline section.\n\n" +
+		"Sources:\n" +
+		"[pull_request_template.md:1-104]()\n"
+
+	got := ParseMarkdown(md)
+	want := []Citation{
+		{
+			Raw:       "readme.md:93-121",
+			Label:     "readme.md:93-121",
+			Path:      "readme.md",
+			StartLine: 93,
+			EndLine:   121,
+			Kind:      KindRange,
+		},
+		{
+			Raw:       "`create-list.md:4`",
+			Label:     "create-list.md:4",
+			Path:      "create-list.md",
+			StartLine: 4,
+			EndLine:   4,
+			Kind:      KindRange,
+		},
+		{
+			Raw:       "[src/vs/base/common/oauth.ts:15-99]",
+			Label:     "src/vs/base/common/oauth.ts:15-99",
+			Path:      "src/vs/base/common/oauth.ts",
+			StartLine: 15,
+			EndLine:   99,
+			Kind:      KindRange,
+		},
+		{
+			Raw:       "readme.md:1-1191",
+			Label:     "readme.md:1-1191",
+			Path:      "readme.md",
+			StartLine: 1,
+			EndLine:   1191,
+			Kind:      KindRange,
+		},
+		{
+			Raw:       "contributing.md:1-31",
+			Label:     "contributing.md:1-31",
+			Path:      "contributing.md",
+			StartLine: 1,
+			EndLine:   31,
+			Kind:      KindRange,
+		},
+		{
+			Raw:       "license:1-121",
+			Label:     "license:1-121",
+			Path:      "license",
+			StartLine: 1,
+			EndLine:   121,
+			Kind:      KindRange,
+		},
+		{
+			Raw:       "`src/a.ts:10-20`",
+			Label:     "src/a.ts:10-20",
+			Path:      "src/a.ts",
+			StartLine: 10,
+			EndLine:   20,
+			Kind:      KindRange,
+		},
+		{
+			Raw:   "`.github/CODEOWNERS`",
+			Label: ".github/CODEOWNERS",
+			Path:  ".github/CODEOWNERS",
+			Kind:  KindFile,
+		},
+		{
+			Raw:       "[15]()",
+			Label:     "15",
+			Path:      "pull_request_template.md",
+			StartLine: 15,
+			EndLine:   15,
+			Kind:      KindRange,
+		},
+		{
+			Raw:       "[pull_request_template.md:1-104]()",
+			Label:     "pull_request_template.md:1-104",
+			Path:      "pull_request_template.md",
+			StartLine: 1,
+			EndLine:   104,
+			Kind:      KindRange,
+		},
+	}
+
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ParseMarkdown unlinked/alternative mismatch:\ngot:  %+v\nwant: %+v", got, want)
+	}
+}
