@@ -265,7 +265,7 @@ test('extractArchive builds valid ZIP readable by Python zipfile with schema v1 
   const page2Html = wrapNextFHtml([makeTChunk('18', md2) + '\n' + initialWikiRow]);
 
   const fetchedUrls = [];
-  const progressLines = [];
+  const progressEvents = [];
   let totalSleptMs = 0;
 
   const result = await extractor.extractArchive({
@@ -276,7 +276,7 @@ test('extractArchive builds valid ZIP readable by Python zipfile with schema v1 
     sleepFn: async (ms) => {
       totalSleptMs += ms;
     },
-    onProgress: (msg) => progressLines.push(msg),
+    onProgress: (event) => progressEvents.push(event),
     fetchFn: async (url) => {
       fetchedUrls.push(url);
       if (url === 'https://deepwiki.com/sindresorhus/awesome/1.1-details') {
@@ -292,7 +292,12 @@ test('extractArchive builds valid ZIP readable by Python zipfile with schema v1 
     'https://deepwiki.com/sindresorhus/awesome/1.1-details',
   ]);
   assert.equal(totalSleptMs, 0);
-  assert.ok(progressLines.some((l) => l.includes('Extracting sindresorhus/awesome: 1/2 pages')));
+  assert.deepEqual(progressEvents, [
+    { phase: 'page', current: 1, total: 2, title: 'sindresorhus/awesome' },
+    { phase: 'page', current: 2, total: 2, title: 'sindresorhus/awesome' },
+    { phase: 'packing', title: 'sindresorhus/awesome', files: 4 },
+    { phase: 'done', filename: 'sindresorhus-awesome-deepwiki.zip', pages: 2, diagrams: 1 },
+  ]);
 
   // Verify ZIP structure and contents using Python zipfile.
   const dir = mkdtempSync(join(tmpdir(), 'deepwiki-zip-test-'));

@@ -463,7 +463,7 @@
       }
     }
     if (urlRepo && (!parsed || !sameRepo(repoFromMetadata(parsed.metadata), urlRepo))) {
-      onProgress(`Loading ${urlRepo.owner}/${urlRepo.repo}...`);
+      onProgress({ phase: 'loading', owner: urlRepo.owner, repo: urlRepo.repo });
       const freshUrl = `https://deepwiki.com/${urlRepo.owner}/${urlRepo.repo}`;
       const resp = await sequentialFetch(freshUrl);
       return parseWikiFromHtml(await resp.text());
@@ -478,7 +478,7 @@
     const resolved = [];
     for (let i = 0; i < nodes.length; i++) {
       const node = nodes[i];
-      onProgress(`Extracting ${title}: ${i + 1}/${nodes.length} pages`);
+      onProgress({ phase: 'page', current: i + 1, total: nodes.length, title });
       let content = node.content;
       if (!node.resolved) {
         const pageUrl = `${deepwikiUrl}/${node.sourceSlug}`;
@@ -531,10 +531,15 @@
       content: JSON.stringify(manifest, null, 2) + '\n',
     });
 
-    onProgress(`Packing ${info.title} archive (${zipEntries.length} files)...`);
+    onProgress({ phase: 'packing', title: info.title, files: zipEntries.length });
     const zipBytes = buildZip(zipEntries);
     const zipFilename = `${info.owner}-${info.repo}-deepwiki.zip`;
-    onProgress(`Done: ${zipFilename} (${pages.length} pages, ${diagramsManifest.length} diagrams)`);
+    onProgress({
+      phase: 'done',
+      filename: zipFilename,
+      pages: pages.length,
+      diagrams: diagramsManifest.length,
+    });
 
     return {
       zipFilename,
@@ -609,6 +614,29 @@
     const { toc, nodes } = buildTocTree(parsed.pages, sidebarSlugs);
     const resolvedPages = await resolvePages(nodes, info.deepwikiUrl, info.title, sequentialFetch, onProgress);
     return assembleArchive(info, toc, resolvedPages, nowFn, onProgress);
+  }
+
+  // --- ui ---
+
+  function formatProgress(event) {
+    switch (event.phase) {
+      case 'loading':
+        return { label: 'Loading...', title: `Loading ${event.owner}/${event.repo}...` };
+      case 'page':
+        return {
+          label: `Exporting ${event.current}/${event.total}`,
+          title: `Extracting ${event.title}: ${event.current}/${event.total} pages`,
+        };
+      case 'packing':
+        return { label: 'Packing...', title: `Packing ${event.title} archive (${event.files} files)...` };
+      case 'done':
+        return {
+          label: 'Exported',
+          title: `Done: ${event.filename} (${event.pages} pages, ${event.diagrams} diagrams)`,
+        };
+      default:
+        return { label: 'Exporting...', title: 'Exporting...' };
+    }
   }
 
   /**
@@ -727,8 +755,8 @@
       const btn = getButton();
       if (btn) btn.disabled = true;
 
-      let latestProgress = `Exporting ${active.owner}/${active.repo}...`;
-      setButtonState('Exporting...', latestProgress);
+      let latestProgress = { label: 'Exporting...', title: `Exporting ${active.owner}/${active.repo}...` };
+      setButtonState(latestProgress.label, latestProgress.title);
 
       try {
         const repoUrl = `${window.location.origin}/${active.owner}/${active.repo}`;
@@ -739,26 +767,15 @@
           repoUrl,
           delaySeconds,
           sidebarSlugs: collectSidebarSlugs(document, active.owner, active.repo),
-          onProgress: (msg) => {
-            latestProgress = msg;
-            const pageMatch = msg.match(/(\d+\/\d+)\s+pages/);
-            if (pageMatch) {
-              setButtonState(`Exporting ${pageMatch[1]}`, msg);
-            } else if (msg.startsWith('Loading ')) {
-              setButtonState('Loading...', msg);
-            } else if (msg.startsWith('Packing ')) {
-              setButtonState('Packing...', msg);
-            } else if (msg.startsWith('Done:')) {
-              setButtonState('Exported', msg);
-            } else {
-              setButtonState('Exporting...', msg);
-            }
+          onProgress: (event) => {
+            latestProgress = formatProgress(event);
+            setButtonState(latestProgress.label, latestProgress.title);
           },
           onPause: (secs, reason) => {
             if (secs > 0) {
               setButtonState(`Paused (${secs}s)`, `Paused (${reason}): resuming in ${secs}s...`);
             } else {
-              setButtonState('Exporting...', latestProgress);
+              setButtonState(latestProgress.label, latestProgress.title);
             }
           },
         });
