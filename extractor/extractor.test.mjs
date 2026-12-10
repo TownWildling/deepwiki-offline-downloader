@@ -419,3 +419,51 @@ test('extractArchive parses host-prefixed repo_full_name (github.com/owner/repo)
   assert.equal(result.manifest.deepwiki_url, 'https://deepwiki.com/sindresorhus/awesome');
   assert.equal(result.manifest.github_url, 'https://github.com/sindresorhus/awesome');
 });
+
+test('parseWikiFromHtml handles direct wiki rows and buildTocTree deduplicates slugs cleanly', () => {
+  const wikiRow =
+    '14:' +
+    JSON.stringify({
+      metadata: { repo_full_name: 'sindresorhus/awesome', commit_hash: 'abc1234' },
+      pages: [
+        { page_plan: { id: '1', title: 'Overview' }, content: '# One\n' },
+        { page_plan: { id: '2', title: 'Overview' }, content: '# Two\n' },
+      ],
+    }) +
+    '\n';
+  const html = wrapNextFHtml([wikiRow]);
+  const parsed = extractor.parseWikiFromHtml(html);
+  assert.equal(parsed.pages.length, 2);
+  assert.equal(parsed.pages[0].content, '# One\n');
+
+  const { toc } = extractor.buildTocTree([
+    { id: '1', title: 'Intro', slug: 'dup-slug' },
+    { id: '2', title: 'Intro Copy', slug: 'dup-slug' },
+  ]);
+  assert.equal(toc[0].slug, 'dup-slug');
+  assert.equal(toc[1].slug, 'dup-slug-2');
+  assert.deepEqual(Object.keys(toc[0]).sort(), ['file', 'id', 'slug', 'title']);
+});
+
+test('extractDiagrams handles tilde fences and ignores shorter closing fences', () => {
+  const md = ['~~~~mermaid', 'graph TD', '~~~', '  A --> B', '~~~~'].join('\n');
+  const { diagrams, files } = extractor.extractDiagrams(md, '1-overview');
+  assert.equal(diagrams.length, 1);
+  assert.equal(files[0].content, 'graph TD\n~~~\n  A --> B\n');
+});
+
+test('parseOwnerRepo handles owner/repo, dotted repo names, and host prefixes', () => {
+  assert.deepEqual(extractor.parseOwnerRepo('sindresorhus/awesome'), {
+    owner: 'sindresorhus',
+    repo: 'awesome',
+  });
+  assert.deepEqual(extractor.parseOwnerRepo('owner/repo.js'), {
+    owner: 'owner',
+    repo: 'repo.js',
+  });
+  assert.deepEqual(extractor.parseOwnerRepo('https://deepwiki.com/sindresorhus/awesome/1-overview'), {
+    owner: 'sindresorhus',
+    repo: 'awesome',
+  });
+  assert.equal(extractor.parseOwnerRepo('owner/repo/extra'), null);
+});
