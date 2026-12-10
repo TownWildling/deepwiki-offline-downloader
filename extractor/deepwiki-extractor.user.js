@@ -120,31 +120,25 @@
     return { textChunks, jsonRows };
   }
 
+  function isWikiPayload(obj) {
+    return Boolean(obj && typeof obj === 'object' && obj.metadata && Array.isArray(obj.pages));
+  }
+
   /**
-   * Recursively locate the `{ metadata, pages }` wiki object inside an RSC JSON row.
-   * @param {any} node
+   * Locate the `{ metadata, pages }` wiki object from a known RSC JSON row shape.
+   * @param {any} row
    * @returns {object|null}
    */
-  function findWikiObject(node) {
-    if (!node || typeof node !== 'object') return null;
-    if (node.wiki && typeof node.wiki === 'object' && Array.isArray(node.wiki.pages)) {
-      return node.wiki;
+  function findWikiObject(row) {
+    if (!row || typeof row !== 'object') return null;
+    const candidate = Array.isArray(row)
+      ? row[0] === '$' && row[3] && typeof row[3] === 'object' ? row[3] : null
+      : row;
+    if (!candidate) return null;
+    if (candidate.wiki && typeof candidate.wiki === 'object' && Array.isArray(candidate.wiki.pages)) {
+      return candidate.wiki;
     }
-    if (node.metadata && Array.isArray(node.pages)) {
-      return node;
-    }
-    if (Array.isArray(node)) {
-      for (const item of node) {
-        const found = findWikiObject(item);
-        if (found) return found;
-      }
-      return null;
-    }
-    for (const key of Object.keys(node)) {
-      const found = findWikiObject(node[key]);
-      if (found) return found;
-    }
-    return null;
+    return isWikiPayload(candidate) ? candidate : null;
   }
 
   /**
@@ -199,32 +193,21 @@
       };
     });
 
-    return { metadata, pages, textChunks };
+    return { metadata, pages };
   }
 
   /**
-   * Create a URL-safe slug `<id>-<kebab-title>`.
+   * Build a cross-platform filename-safe slug, preferring rawSlug over id + title.
    * @param {string} id
    * @param {string} title
+   * @param {string|null|undefined} [rawSlug]
    * @returns {string}
    */
-  function makeSlug(id, title) {
-    const cleanTitle = String(title || '')
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-+|-+$/g, '');
-    if (!id) return cleanTitle || 'page';
-    if (!cleanTitle) return String(id);
-    return `${id}-${cleanTitle}`;
-  }
-
-  /**
-   * Sanitize a slug so it is safe as a cross-platform filename (no colons, parens, etc.).
-   * @param {string} raw
-   * @returns {string}
-   */
-  function sanitizeSlug(raw) {
-    const cleaned = String(raw || '')
+  function filenameSlug(id, title, rawSlug) {
+    const source =
+      rawSlug ||
+      [id, String(title || '').toLowerCase()].filter(Boolean).join('-');
+    const cleaned = String(source || '')
       .replace(/[^a-zA-Z0-9._-]+/g, '-')
       .replace(/-+/g, '-')
       .replace(/^[-.]+|[-.]+$/g, '');
@@ -246,8 +229,8 @@
     for (const page of pages) {
       const id = String(page.id || '').trim();
       const title = String(page.title || '').trim();
-      const rawSlug = (sidebarSlugs && sidebarSlugs[id]) || page.slug || makeSlug(id, title);
-      const baseSlug = sanitizeSlug(rawSlug);
+      const rawSlug = (sidebarSlugs && sidebarSlugs[id]) || page.slug || '';
+      const baseSlug = filenameSlug(id, title, rawSlug);
       let slug = baseSlug;
       let n = 2;
       while (usedSlugs.has(slug)) {
@@ -308,20 +291,18 @@
     const lines = String(markdown || '').split(/\r?\n/);
     const diagrams = [];
     const files = [];
-    let inFence = false;
-    let fenceChar = '';
-    let fenceLen = 0;
+    let closeRe = null;
     let diagramLang = null;
     let buf = [];
     let index = 0;
 
     for (const line of lines) {
-      if (!inFence) {
+      if (!closeRe) {
         const openMatch = line.match(/^\s*(`{3,}|~{3,})\s*([^\s`~]*)/);
         if (openMatch) {
-          inFence = true;
-          fenceChar = openMatch[1][0];
-          fenceLen = openMatch[1].length;
+          const fenceChar = openMatch[1][0];
+          const fenceLen = openMatch[1].length;
+          closeRe = new RegExp(`^\\s*${fenceChar}{${fenceLen},}\\s*$`);
           const lang = (openMatch[2] || '').toLowerCase();
           if (Object.prototype.hasOwnProperty.call(DIAGRAM_EXTENSIONS, lang)) {
             diagramLang = lang;
@@ -330,28 +311,25 @@
             diagramLang = null;
           }
         }
-      } else {
-        const closeRe = new RegExp(`^\\s*${fenceChar}{${fenceLen},}\\s*$`);
-        if (closeRe.test(line)) {
-          if (diagramLang) {
-            index++;
-            const ext = DIAGRAM_EXTENSIONS[diagramLang];
-            const filePath = `diagrams/${articleSlug}-${index}.${ext}`;
-            const content = buf.join('\n') + '\n';
-            diagrams.push({
-              article_slug: articleSlug,
-              index,
-              format: diagramLang,
-              file: filePath,
-            });
-            files.push({ path: filePath, content });
-          }
-          inFence = false;
-          diagramLang = null;
-          buf = [];
-        } else if (diagramLang) {
-          buf.push(line);
+      } else if (closeRe.test(line)) {
+        if (diagramLang) {
+          index++;
+          const ext = DIAGRAM_EXTENSIONS[diagramLang];
+          const filePath = `diagrams/${articleSlug}-${index}.${ext}`;
+          const content = buf.join('\n') + '\n';
+          diagrams.push({
+            article_slug: articleSlug,
+            index,
+            format: diagramLang,
+            file: filePath,
+          });
+          files.push({ path: filePath, content });
         }
+        closeRe = null;
+        diagramLang = null;
+        buf = [];
+      } else if (diagramLang) {
+        buf.push(line);
       }
     }
 
@@ -393,18 +371,12 @@
     if (waitMs <= 0) return;
     const sleepFn = opts.sleepFn || defaultSleep;
     const onPause = opts.onPause || (() => {});
-
-    if (opts.sleepFn) {
-      onPause(Math.ceil(waitMs / 1000), reason);
-      await sleepFn(waitMs);
-      onPause(0, '');
-      return;
-    }
+    const stepMs = opts.stepMs > 0 ? opts.stepMs : 1000;
 
     let remaining = waitMs;
     while (remaining > 0) {
       onPause(Math.ceil(remaining / 1000), reason);
-      const step = Math.min(1000, remaining);
+      const step = Math.min(stepMs, remaining);
       await sleepFn(step);
       remaining -= step;
     }
@@ -422,25 +394,22 @@
     const maxRetries = opts.maxRetries !== undefined ? opts.maxRetries : 5;
     const backoffFloorMs = opts.backoffFloorMs !== undefined ? opts.backoffFloorMs : 2000;
 
-    let attempt = 0;
-    while (true) {
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
       const resp = await fetchFn(url, { credentials: 'include' });
       if (resp.ok) {
         return resp;
       }
-      if (resp.status === 429 || resp.status === 503) {
-        if (attempt >= maxRetries) {
-          throw new Error(`HTTP ${resp.status} for ${url} after ${maxRetries} retries`);
-        }
-        const retryAfterRaw = resp.headers && resp.headers.get ? resp.headers.get('Retry-After') : null;
-        const retryAfterMs = parseRetryAfter(retryAfterRaw, nowFn());
-        const waitMs = retryAfterMs !== null ? retryAfterMs : backoffFloorMs * Math.pow(2, attempt);
-        const reason = retryAfterMs !== null ? 'Retry-After' : `HTTP ${resp.status} backoff`;
-        await waitWithCountdown(waitMs, reason, opts);
-        attempt++;
-        continue;
+      if (resp.status !== 429 && resp.status !== 503) {
+        throw new Error(`HTTP ${resp.status} for ${url}`);
       }
-      throw new Error(`HTTP ${resp.status} for ${url}`);
+      if (attempt >= maxRetries) {
+        throw new Error(`HTTP ${resp.status} for ${url} after ${maxRetries} retries`);
+      }
+      const retryAfterRaw = resp.headers && resp.headers.get ? resp.headers.get('Retry-After') : null;
+      const retryAfterMs = parseRetryAfter(retryAfterRaw, nowFn());
+      const waitMs = retryAfterMs !== null ? retryAfterMs : backoffFloorMs * Math.pow(2, attempt);
+      const reason = retryAfterMs !== null ? 'Retry-After' : `HTTP ${resp.status} backoff`;
+      await waitWithCountdown(waitMs, reason, opts);
     }
   }
 
@@ -564,12 +533,9 @@
       .split('/')
       .map((s) => s.trim())
       .filter(Boolean);
-    if (parts.length >= 3 && (parts[0].includes('.') || parts[0].includes(':'))) {
-      return { owner: parts[1], repo: parts[2] };
-    }
-    if (parts.length === 2) {
-      return { owner: parts[0], repo: parts[1] };
-    }
+    const hasHost = parts.length >= 3 && (parts[0].includes('.') || parts[0].includes(':'));
+    if (hasHost) return { owner: parts[1], repo: parts[2] };
+    if (parts.length === 2) return { owner: parts[0], repo: parts[1] };
     return null;
   }
 
@@ -991,20 +957,12 @@
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
-      extractNextFlightStream,
-      parseRscStream,
-      findWikiObject,
-      resolveChunkRef,
       parseWikiFromHtml,
-      makeSlug,
       buildTocTree,
       extractDiagrams,
       parseRetryAfter,
       fetchWithRetry,
       parseOwnerRepo,
-      htmlMatchesRepo,
-      collectSidebarSlugs,
-      buildZip,
       extractArchive,
     };
   }
