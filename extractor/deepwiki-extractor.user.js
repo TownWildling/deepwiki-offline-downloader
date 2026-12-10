@@ -221,8 +221,7 @@
    */
   function buildTocTree(pages, sidebarSlugs = {}) {
     const toc = [];
-    const flat = [];
-    const sourceSlugs = [];
+    const nodes = [];
     const byId = new Map();
     const usedSlugs = new Set();
 
@@ -238,16 +237,23 @@
         n++;
       }
       usedSlugs.add(slug);
-      const node = {
+      const tocNode = {
         id,
         title,
         slug,
         file: `articles/${slug}.md`,
         children: [],
       };
-      flat.push(node);
-      sourceSlugs.push(rawSlug);
-      if (id) byId.set(id, node);
+      nodes.push({
+        id,
+        title,
+        slug,
+        file: tocNode.file,
+        sourceSlug: rawSlug || slug,
+        content: page.content || '',
+        resolved: Boolean(page.resolved),
+      });
+      if (id) byId.set(id, tocNode);
 
       let parent = null;
       if (id.includes('.')) {
@@ -262,14 +268,14 @@
         }
       }
       if (parent) {
-        parent.children.push(node);
+        parent.children.push(tocNode);
       } else {
-        toc.push(node);
+        toc.push(tocNode);
       }
     }
 
-    const pruneEmptyChildren = (nodes) => {
-      for (const n of nodes) {
+    const pruneEmptyChildren = (list) => {
+      for (const n of list) {
         if (n.children && n.children.length > 0) {
           pruneEmptyChildren(n.children);
         } else {
@@ -279,7 +285,7 @@
     };
     pruneEmptyChildren(toc);
 
-    return { toc, flat, sourceSlugs };
+    return { toc, nodes };
   }
 
   /**
@@ -431,29 +437,115 @@
     return null;
   }
 
+  function repoFromMetadata(meta) {
+    if (!meta || typeof meta !== 'object') return null;
+    return parseOwnerRepo(meta.repo_full_name) || parseOwnerRepo(meta.repo_name);
+  }
+
+  function sameRepo(a, b) {
+    return Boolean(
+      a && b &&
+      a.owner.toLowerCase() === b.owner.toLowerCase() &&
+      a.repo.toLowerCase() === b.repo.toLowerCase()
+    );
+  }
+
   /**
-   * Check whether a parsed DeepWiki HTML payload belongs to the expected owner/repo.
-   * @param {string} html
-   * @param {string} owner
-   * @param {string} repo
-   * @returns {boolean}
+   * Parse wiki payload from DOM HTML once, refetching fresh HTML if SPA DOM is stale.
    */
-  function htmlMatchesRepo(html, owner, repo) {
-    if (!html || !owner || !repo) return false;
-    try {
-      const parsed = parseWikiFromHtml(html);
-      const meta = parsed.metadata || {};
-      const parsedRepo =
-        parseOwnerRepo(meta.repo_full_name) ||
-        parseOwnerRepo(meta.repo_name);
-      return Boolean(
-        parsedRepo &&
-        parsedRepo.owner.toLowerCase() === owner.toLowerCase() &&
-        parsedRepo.repo.toLowerCase() === repo.toLowerCase()
-      );
-    } catch (_) {
-      return false;
+  async function loadWikiPayload(html, urlRepo, sequentialFetch, onProgress) {
+    let parsed = null;
+    if (html) {
+      try {
+        parsed = parseWikiFromHtml(html);
+      } catch (_) {
+        // Fall through to refetch when urlRepo is known.
+      }
     }
+    if (urlRepo && (!parsed || !sameRepo(repoFromMetadata(parsed.metadata), urlRepo))) {
+      onProgress(`Loading ${urlRepo.owner}/${urlRepo.repo}...`);
+      const freshUrl = `https://deepwiki.com/${urlRepo.owner}/${urlRepo.repo}`;
+      const resp = await sequentialFetch(freshUrl);
+      return parseWikiFromHtml(await resp.text());
+    }
+    return parsed || parseWikiFromHtml(html);
+  }
+
+  /**
+   * Resolve content for every TOC node, sequentially fetching unresolved pages.
+   */
+  async function resolvePages(nodes, deepwikiUrl, title, sequentialFetch, onProgress) {
+    const resolved = [];
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      onProgress(`Extracting ${title}: ${i + 1}/${nodes.length} pages`);
+      let content = node.content;
+      if (!node.resolved) {
+        const pageUrl = `${deepwikiUrl}/${node.sourceSlug}`;
+        const resp = await sequentialFetch(pageUrl);
+        const subParsed = parseWikiFromHtml(await resp.text());
+        const match = subParsed.pages.find((p) => p.id === node.id && p.resolved);
+        if (!match) {
+          throw new Error(`Failed to resolve page content for ${node.slug}`);
+        }
+        content = match.content;
+      }
+      resolved.push({ ...node, content });
+    }
+    return resolved;
+  }
+
+  /**
+   * Assemble manifest, extracted diagrams, and final schema v1 ZIP bytes.
+   */
+  function assembleArchive(info, toc, pages, nowFn, onProgress) {
+    const zipEntries = [];
+    const diagramsManifest = [];
+    for (const page of pages) {
+      zipEntries.push({ path: page.file, content: page.content });
+      const { diagrams, files } = extractDiagrams(page.content, page.slug);
+      diagramsManifest.push(...diagrams);
+      for (const df of files) {
+        zipEntries.push(df);
+      }
+    }
+
+    const extractedAt = new Date(nowFn()).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    const manifest = {
+      schema_version: 1,
+      owner: info.owner,
+      repo: info.repo,
+      title: info.title,
+      deepwiki_url: info.deepwikiUrl,
+      github_url: info.githubUrl,
+      commit_hash: info.commitHash,
+      extracted_at: extractedAt,
+      ...(info.generatedAt ? { generated_at: info.generatedAt } : {}),
+      toc,
+      assets: [],
+      diagrams: diagramsManifest,
+    };
+
+    zipEntries.unshift({
+      path: 'manifest.json',
+      content: JSON.stringify(manifest, null, 2) + '\n',
+    });
+
+    onProgress(`Packing ${info.title} archive (${zipEntries.length} files)...`);
+    const zipBytes = buildZip(zipEntries);
+    const zipFilename = `${info.owner}-${info.repo}-deepwiki.zip`;
+    onProgress(`Done: ${zipFilename} (${pages.length} pages, ${diagramsManifest.length} diagrams)`);
+
+    return {
+      zipFilename,
+      zipBytes,
+      manifest,
+      stats: {
+        pages: pages.length,
+        images: 0,
+        diagrams: diagramsManifest.length,
+      },
+    };
   }
 
   /**
@@ -490,110 +582,33 @@
       return fetchWithRetry(url, fetchOpts);
     };
 
-    // Next.js SPA navigations keep earlier __next_f scripts in the DOM.
-    // Fetch fresh HTML for the active repo when the DOM payload belongs to another repo.
-    let sourceHtml = html;
-    if (urlRepo && !htmlMatchesRepo(sourceHtml, urlRepo.owner, urlRepo.repo)) {
-      onProgress(`Loading ${urlRepo.owner}/${urlRepo.repo}...`);
-      const freshUrl = `https://deepwiki.com/${urlRepo.owner}/${urlRepo.repo}`;
-      const resp = await sequentialFetch(freshUrl);
-      sourceHtml = await resp.text();
-    }
-
-    const parsed = parseWikiFromHtml(sourceHtml);
+    const parsed = await loadWikiPayload(html, urlRepo, sequentialFetch, onProgress);
     const meta = parsed.metadata || {};
-
-    const parsedRepo =
-      parseOwnerRepo(meta.repo_full_name) ||
-      parseOwnerRepo(meta.repo_name) ||
-      urlRepo;
+    const parsedRepo = repoFromMetadata(meta) || urlRepo;
     const owner = parsedRepo ? parsedRepo.owner : '';
     const repo = parsedRepo ? parsedRepo.repo : '';
     if (!owner || !repo) {
       throw new Error('Could not determine repository owner/name');
     }
 
-    const title = `${owner}/${repo}`;
-    const deepwikiUrl = `https://deepwiki.com/${owner}/${repo}`;
-    const githubUrl = `https://github.com/${owner}/${repo}`;
     const commitHash = String(meta.full_commit_sha || meta.commit_hash || '').trim();
     if (!commitHash) {
       throw new Error('Could not determine repository commit hash from DeepWiki payload');
     }
 
-    const { toc, flat, sourceSlugs } = buildTocTree(parsed.pages, sidebarSlugs);
-
-    // Resolve all pages (sequentially fetching any missing pages).
-    const resolvedPages = [];
-    for (let i = 0; i < parsed.pages.length; i++) {
-      const page = parsed.pages[i];
-      const node = flat[i];
-      onProgress(`Extracting ${title}: ${i + 1}/${parsed.pages.length} pages`);
-
-      let content = page.content;
-      if (!page.resolved) {
-        const fetchSlug = sourceSlugs[i] || node.slug;
-        const pageUrl = `${deepwikiUrl}/${fetchSlug}`;
-        const resp = await sequentialFetch(pageUrl);
-        const pageHtml = await resp.text();
-        const subParsed = parseWikiFromHtml(pageHtml);
-        const match = subParsed.pages.find((p) => p.id === page.id && p.resolved);
-        if (!match) {
-          throw new Error(`Failed to resolve page content for ${node.slug}`);
-        }
-        content = match.content;
-      }
-      resolvedPages.push({ node, content });
-    }
-
-    // Finalize articles and extract diagrams.
-    const zipEntries = [];
-    const diagramsManifest = [];
-    for (const rp of resolvedPages) {
-      zipEntries.push({ path: rp.node.file, content: rp.content });
-      const { diagrams, files } = extractDiagrams(rp.content, rp.node.slug);
-      diagramsManifest.push(...diagrams);
-      for (const df of files) {
-        zipEntries.push(df);
-      }
-    }
-
-    const extractedAt = new Date(nowFn()).toISOString().replace(/\.\d{3}Z$/, 'Z');
-    const manifest = {
-      schema_version: 1,
+    const info = {
       owner,
       repo,
-      title,
-      deepwiki_url: deepwikiUrl,
-      github_url: githubUrl,
-      commit_hash: commitHash,
-      extracted_at: extractedAt,
-      ...(meta.generated_at ? { generated_at: meta.generated_at } : {}),
-      toc,
-      assets: [],
-      diagrams: diagramsManifest,
+      title: `${owner}/${repo}`,
+      deepwikiUrl: `https://deepwiki.com/${owner}/${repo}`,
+      githubUrl: `https://github.com/${owner}/${repo}`,
+      commitHash,
+      generatedAt: meta.generated_at || '',
     };
 
-    zipEntries.unshift({
-      path: 'manifest.json',
-      content: JSON.stringify(manifest, null, 2) + '\n',
-    });
-
-    onProgress(`Packing ${title} archive (${zipEntries.length} files)...`);
-    const zipBytes = buildZip(zipEntries);
-    const zipFilename = `${owner}-${repo}-deepwiki.zip`;
-    onProgress(`Done: ${zipFilename} (${resolvedPages.length} pages, ${diagramsManifest.length} diagrams)`);
-
-    return {
-      zipFilename,
-      zipBytes,
-      manifest,
-      stats: {
-        pages: resolvedPages.length,
-        images: 0,
-        diagrams: diagramsManifest.length,
-      },
-    };
+    const { toc, nodes } = buildTocTree(parsed.pages, sidebarSlugs);
+    const resolvedPages = await resolvePages(nodes, info.deepwikiUrl, info.title, sequentialFetch, onProgress);
+    return assembleArchive(info, toc, resolvedPages, nowFn, onProgress);
   }
 
   /**
