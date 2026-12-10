@@ -100,6 +100,8 @@ Without positional arguments, `build` reads all `.zip` archives in `./archives` 
 | `-v`, `--verbose` | `false` | Show git progress, build timings, and missing cited files |
 | `-h`, `--help` | — | Show command help |
 
+`build` stops at the first archive that fails. Archives that already completed stay in the output directory. In library mode, `deepwiki-site` does not update the root catalog after that stop. Fix the failed archive. Then run the command again.
+
 ### Serve an existing build
 
 Preview a built library without rebuilding archives:
@@ -118,6 +120,8 @@ Preview a built library without rebuilding archives:
 | `--port <num>` | `8000` | Bind port (falls back to the next free port if busy) |
 | `--no-open` | `false` | Do not open the default browser |
 | `-h`, `--help` | — | Show command help |
+
+If the selected port is busy, `serve` and `build --serve` print the new port on stderr and continue. After the URL, the server prints `Press Ctrl-C to stop.`
 
 ### Clear the code cache
 
