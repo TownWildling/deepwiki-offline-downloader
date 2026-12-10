@@ -482,6 +482,9 @@ test('parseWikiFromHtml locates wiki payloads nested inside wrapped RSC rows', (
     ['$', 'div', null, { children: { wiki } }],
     { data: { wiki } },
     ['$', 'div', null, { children: [['$', 'span', null, {}], ['$', 'section', null, { data: wiki }]] }],
+    ['$', 'div', null, { children: '...' }, wiki],
+    ['$', 'div', null, null, { wiki }],
+    [['$', 'div', null, null], ['$', 'section', null, { wiki }]],
   ];
 
   for (const row of cases) {

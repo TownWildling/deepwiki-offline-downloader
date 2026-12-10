@@ -132,9 +132,6 @@
   function findWikiObject(node) {
     if (!node || typeof node !== 'object') return null;
     if (Array.isArray(node)) {
-      if (node[0] === '$') {
-        return findWikiObject(node[3]);
-      }
       for (const item of node) {
         const found = findWikiObject(item);
         if (found) return found;
