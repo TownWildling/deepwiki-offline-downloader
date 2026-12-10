@@ -533,3 +533,37 @@ test('parseWikiFromHtml skips decoy metadata/pages and non-payload wiki objects'
   ]);
   assert.throws(() => extractor.parseWikiFromHtml(decoyOnlyHtml), /Could not locate DeepWiki payload/);
 });
+
+test('buildTocTree normalizes dots and underscores in fallback titles and keeps baseSlug as sourceSlug', () => {
+  const { toc, nodes } = extractor.buildTocTree([
+    { id: '1.1', title: 'Next.js Setup' },
+    { id: '1.2', title: 'snake_case Module' },
+    { id: '1.1', title: 'Next.js Setup' },
+  ]);
+
+  assert.equal(toc[0].slug, '1.1-next-js-setup');
+  assert.equal(toc[1].slug, '1.2-snake-case-module');
+  assert.equal(toc[2].slug, '1.1-next-js-setup-2');
+  assert.equal(nodes[2].sourceSlug, '1.1-next-js-setup');
+});
+
+test('parseWikiFromHtml accepts lazy payloads with null or omitted content', () => {
+  const lazyCases = [
+    {
+      metadata: { repo_full_name: 'sindresorhus/awesome', commit_hash: 'abc1234' },
+      pages: [{ page_plan: { id: '1', title: 'Overview' }, content: null }],
+    },
+    {
+      metadata: { repo_full_name: 'sindresorhus/awesome', commit_hash: 'abc1234' },
+      pages: [{ id: '1', title: 'Overview' }],
+    },
+  ];
+
+  for (const wiki of lazyCases) {
+    const html = wrapNextFHtml([`14:${JSON.stringify({ wiki })}\n`]);
+    const parsed = extractor.parseWikiFromHtml(html);
+    assert.equal(parsed.pages.length, 1);
+    assert.equal(parsed.pages[0].resolved, false);
+    assert.equal(parsed.pages[0].content, '');
+  }
+});

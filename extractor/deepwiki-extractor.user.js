@@ -121,9 +121,12 @@
   }
 
   function isWikiPage(entry) {
-    if (!entry || typeof entry !== 'object' || typeof entry.content !== 'string') return false;
-    const plan = entry.page_plan && typeof entry.page_plan === 'object' ? entry.page_plan : entry;
-    return plan.id !== undefined && plan.id !== null && String(plan.id).trim() !== '';
+    if (!entry || typeof entry !== 'object') return false;
+    const hasPlan = Boolean(entry.page_plan && typeof entry.page_plan === 'object');
+    const plan = hasPlan ? entry.page_plan : entry;
+    if (plan.id === undefined || plan.id === null || String(plan.id).trim() === '') return false;
+    if (typeof entry.content === 'string') return true;
+    return (entry.content === undefined || entry.content === null) && (hasPlan || Boolean(String(plan.title || '').trim()));
   }
 
   function isWikiPayload(obj) {
@@ -227,9 +230,8 @@
    * @returns {string}
    */
   function filenameSlug(id, title, rawSlug) {
-    const source =
-      rawSlug ||
-      [id, String(title || '').toLowerCase()].filter(Boolean).join('-');
+    const cleanTitle = String(title || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+    const source = rawSlug || [id, cleanTitle].filter(Boolean).join('-');
     const cleaned = String(source || '')
       .replace(/[^a-zA-Z0-9._-]+/g, '-')
       .replace(/-+/g, '-')
@@ -272,7 +274,7 @@
         title,
         slug,
         file: tocNode.file,
-        sourceSlug: rawSlug || slug,
+        sourceSlug: rawSlug || baseSlug,
         content: page.content || '',
         resolved: Boolean(page.resolved),
       });
