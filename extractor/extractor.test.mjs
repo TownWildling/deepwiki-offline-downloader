@@ -472,3 +472,23 @@ test('parseOwnerRepo handles owner/repo, dotted repo names, and host prefixes', 
   });
   assert.equal(extractor.parseOwnerRepo('owner/repo/extra'), null);
 });
+
+test('parseWikiFromHtml locates wiki payloads nested inside wrapped RSC rows', () => {
+  const wiki = {
+    metadata: { repo_full_name: 'sindresorhus/awesome', commit_hash: 'abc1234' },
+    pages: [{ page_plan: { id: '1', title: 'Overview' }, content: '# Wrapped\n' }],
+  };
+  const cases = [
+    ['$', 'div', null, { children: { wiki } }],
+    { data: { wiki } },
+    ['$', 'div', null, { children: [['$', 'span', null, {}], ['$', 'section', null, { data: wiki }]] }],
+  ];
+
+  for (const row of cases) {
+    const html = wrapNextFHtml([`14:${JSON.stringify(row)}\n`]);
+    const parsed = extractor.parseWikiFromHtml(html);
+    assert.equal(parsed.metadata.repo_full_name, 'sindresorhus/awesome');
+    assert.equal(parsed.pages.length, 1);
+    assert.equal(parsed.pages[0].content, '# Wrapped\n');
+  }
+});

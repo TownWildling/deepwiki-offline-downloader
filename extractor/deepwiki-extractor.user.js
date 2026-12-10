@@ -125,20 +125,33 @@
   }
 
   /**
-   * Locate the `{ metadata, pages }` wiki object from a known RSC JSON row shape.
-   * @param {any} row
+   * Recursively locate the `{ metadata, pages }` wiki object inside an RSC JSON row.
+   * @param {any} node
    * @returns {object|null}
    */
-  function findWikiObject(row) {
-    if (!row || typeof row !== 'object') return null;
-    const candidate = Array.isArray(row)
-      ? row[0] === '$' && row[3] && typeof row[3] === 'object' ? row[3] : null
-      : row;
-    if (!candidate) return null;
-    if (candidate.wiki && typeof candidate.wiki === 'object' && Array.isArray(candidate.wiki.pages)) {
-      return candidate.wiki;
+  function findWikiObject(node) {
+    if (!node || typeof node !== 'object') return null;
+    if (Array.isArray(node)) {
+      if (node[0] === '$') {
+        return findWikiObject(node[3]);
+      }
+      for (const item of node) {
+        const found = findWikiObject(item);
+        if (found) return found;
+      }
+      return null;
     }
-    return isWikiPayload(candidate) ? candidate : null;
+    if (node.wiki && typeof node.wiki === 'object' && Array.isArray(node.wiki.pages)) {
+      return node.wiki;
+    }
+    if (isWikiPayload(node)) {
+      return node;
+    }
+    for (const value of Object.values(node)) {
+      const found = findWikiObject(value);
+      if (found) return found;
+    }
+    return null;
   }
 
   /**
