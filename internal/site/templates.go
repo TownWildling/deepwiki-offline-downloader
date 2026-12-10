@@ -27,21 +27,20 @@ type headingItem struct {
 }
 
 type pageBaseData struct {
-	SiteTitle      string
-	PageTitle      string
-	Owner          string
-	Repo           string
-	CommitHash     string
-	ShortCommit    string
-	GitHubURL      string
-	DeepWikiURL    string
-	BasePath       string
-	LibraryURL     string
-	FirstURL       string
-	CodeURL        string
-	HasCodeCache   bool
-	CodeButtonText string
-	TOCHTML        template.HTML
+	SiteTitle    string
+	PageTitle    string
+	Owner        string
+	Repo         string
+	CommitHash   string
+	ShortCommit  string
+	GitHubURL    string
+	DeepWikiURL  string
+	BasePath     string
+	LibraryURL   string
+	FirstURL     string
+	CodeURL      string
+	HasCodeCache bool
+	TOCHTML      template.HTML
 }
 
 type articlePageData struct {

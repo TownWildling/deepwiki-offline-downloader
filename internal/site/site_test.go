@@ -513,8 +513,8 @@ func TestLanguageForPathFastIndex(t *testing.T) {
 		"no_ext_unknown": "Plain Text",
 	}
 	for path, want := range cases {
-		if got := LanguageForPath(path); got != want {
-			t.Errorf("LanguageForPath(%q) = %q, want %q", path, got, want)
+		if got := highlight.LanguageForPath(path); got != want {
+			t.Errorf("highlight.LanguageForPath(%q) = %q, want %q", path, got, want)
 		}
 	}
 }

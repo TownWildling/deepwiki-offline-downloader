@@ -35,12 +35,13 @@ import (
 
 // Options configures static human-facing HTML site generation.
 type Options struct {
-	Archive    *schema.Archive
-	Cache      *codecache.Result
-	OutDir     string
-	BasePath   string
-	LibraryURL string
-	Refresh    bool
+	Archive        *schema.Archive
+	ParsedArticles map[string]*citation.Article
+	Cache          *codecache.Result
+	OutDir         string
+	BasePath       string
+	LibraryURL     string
+	Refresh        bool
 }
 
 const siteCacheMarkerName = ".dw-site-cache.json"
@@ -124,7 +125,7 @@ func Build(ctx context.Context, opts Options) error {
 		return fmt.Errorf("site: create output dir: %w", err)
 	}
 
-	hasCodeCache := opts.Cache != nil && opts.Cache.Mode != "" && opts.Cache.Mode != codecache.ModeNone
+	hasCodeCache := opts.Cache.Enabled()
 	cacheMode := string(codecache.ModeNone)
 	cachedFileCount := 0
 	var missingCited []string
@@ -722,7 +723,7 @@ func writeCodeData(outDir string, manifest schema.Manifest, cache *codecache.Res
 		for _, rel := range cache.AllFiles {
 			idx.Files = append(idx.Files, codeFileSummary{
 				Path:     rel,
-				Language: LanguageForPath(rel),
+				Language: highlight.LanguageForPath(rel),
 				Cited:    citedMap[rel],
 			})
 		}
@@ -732,14 +733,6 @@ func writeCodeData(outDir string, manifest schema.Manifest, cache *codecache.Res
 		return nil, err
 	}
 	return idx.Files, nil
-}
-
-func isBinaryContent(data []byte) bool {
-	n := len(data)
-	if n > 8192 {
-		n = 8192
-	}
-	return bytes.IndexByte(data[:n], 0) != -1
 }
 
 var renderBufPool = sync.Pool{

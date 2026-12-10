@@ -13,14 +13,36 @@ import (
 	"github.com/yuin/goldmark/util"
 )
 
-// fencedCodeRenderer renders mermaid blocks as interactive SVG diagram containers
-// and all other fenced code blocks with Chroma syntax highlighting.
+// kindCitation is a goldmark AST node for a pre-rendered citation or article link.
+var kindCitation = ast.NewNodeKind("DeepWikiCitation")
+
+type citationNode struct {
+	ast.BaseInline
+	html  string
+	label string
+}
+
+func (n *citationNode) Kind() ast.NodeKind { return kindCitation }
+func (n *citationNode) Dump(source []byte, level int) {
+	ast.DumpHelper(n, source, level, nil, nil)
+}
+
+// fencedCodeRenderer renders mermaid blocks as interactive SVG diagram containers,
+// other fenced code blocks with Chroma syntax highlighting, and citationNode inlines.
 type fencedCodeRenderer struct {
 	diagramCount int
 }
 
 func (r *fencedCodeRenderer) RegisterFuncs(reg renderer.NodeRendererFuncRegisterer) {
 	reg.Register(ast.KindFencedCodeBlock, r.renderFencedCodeBlock)
+	reg.Register(kindCitation, r.renderCitation)
+}
+
+func (r *fencedCodeRenderer) renderCitation(w util.BufWriter, _ []byte, node ast.Node, entering bool) (ast.WalkStatus, error) {
+	if entering {
+		_, _ = w.WriteString(node.(*citationNode).html)
+	}
+	return ast.WalkSkipChildren, nil
 }
 
 func (r *fencedCodeRenderer) renderFencedCodeBlock(w util.BufWriter, source []byte, node ast.Node, entering bool) (ast.WalkStatus, error) {

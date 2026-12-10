@@ -81,7 +81,7 @@ func BuildCatalog(ctx context.Context, opts CatalogOptions) ([]SiteMeta, error) 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := writeCatalogAssets(opts.OutDir); err != nil {
+	if err := writeEmbeddedAssets(opts.OutDir, "", catalogAssetFiles); err != nil {
 		return nil, fmt.Errorf("site: write catalog assets: %w", err)
 	}
 
@@ -169,28 +169,12 @@ func scanSiteMetas(ctx context.Context, outDir string) ([]SiteMeta, error) {
 	return metas, nil
 }
 
-func writeCatalogAssets(outDir string) error {
-	files := []string{
-		"assets/style.css",
-		"assets/fonts/Geist-Variable.woff2",
-		"assets/fonts/Geist-Italic-Variable.woff2",
-		"assets/fonts/GeistMono-Variable.woff2",
-		"assets/fonts/GeistMono-Italic-Variable.woff2",
-	}
-	for _, p := range files {
-		data, err := embeddedAssets.ReadFile(p)
-		if err != nil {
-			return fmt.Errorf("read embedded asset %s: %w", p, err)
-		}
-		dest := filepath.Join(outDir, filepath.FromSlash(p))
-		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-			return err
-		}
-		if err := os.WriteFile(dest, data, 0o644); err != nil {
-			return err
-		}
-	}
-	return nil
+var catalogAssetFiles = []string{
+	"assets/style.css",
+	"assets/fonts/Geist-Variable.woff2",
+	"assets/fonts/Geist-Italic-Variable.woff2",
+	"assets/fonts/GeistMono-Variable.woff2",
+	"assets/fonts/GeistMono-Italic-Variable.woff2",
 }
 
 func writeCatalogLLMsTxt(outDir string, metas []SiteMeta) error {
