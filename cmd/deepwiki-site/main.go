@@ -23,7 +23,7 @@ import (
 	"deepwiki-site/internal/site"
 )
 
-const version = "0.3.3"
+const version = "0.4.0"
 
 type usageError struct {
 	msg     string
