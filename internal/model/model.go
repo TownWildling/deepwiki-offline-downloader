@@ -22,10 +22,11 @@ import (
 
 // Options configures static model-layer generation.
 type Options struct {
-	Archive *schema.Archive
-	Cache   *codecache.Result
-	OutDir  string
-	Refresh bool
+	Archive        *schema.Archive
+	ParsedArticles map[string]*citation.Article
+	Cache          *codecache.Result
+	OutDir         string
+	Refresh        bool
 }
 
 // Summary reports counts and missing citations produced by Build.
@@ -84,13 +85,17 @@ func Build(ctx context.Context, opts Options) (*Summary, error) {
 	flatTOC := schema.FlattenTOC(manifest.TOC)
 	idToSlug := schema.BuildIDToSlugMap(manifest.TOC)
 
-	tocArticles := make(map[string]string, len(flatTOC))
+	tocArticles := make(map[string]*citation.Article, len(flatTOC))
 	for _, node := range flatTOC {
+		if parsed, ok := opts.ParsedArticles[node.Slug]; ok && parsed != nil {
+			tocArticles[node.Slug] = parsed
+			continue
+		}
 		md, ok := opts.Archive.Articles[node.Slug]
 		if !ok {
 			return nil, fmt.Errorf("model: missing article content for slug %q", node.Slug)
 		}
-		tocArticles[node.Slug] = md
+		tocArticles[node.Slug] = citation.ParseArticle(md)
 	}
 
 	summary := &Summary{
@@ -199,7 +204,7 @@ func writeArticlesAndFull(
 	outDir string,
 	manifest schema.Manifest,
 	flatTOC []schema.TocNode,
-	tocArticles map[string]string,
+	tocArticles map[string]*citation.Article,
 	idToSlug map[string]string,
 	cache *codecache.Result,
 	hasCache bool,
@@ -213,7 +218,6 @@ func writeArticlesAndFull(
 	}
 
 	fullParts := make([]string, len(flatTOC))
-	articleSnippets := make([][]citation.SnippetKey, len(flatTOC))
 
 	workers := runtime.GOMAXPROCS(0)
 	if workers < 1 {

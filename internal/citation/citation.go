@@ -32,6 +32,121 @@ type SnippetKey struct {
 	EndLine   int
 }
 
+// Span marks either a code citation or an internal #section link in markdown.
+type Span struct {
+	Start     int
+	End       int
+	Label     string
+	SectionID string
+	Citations []Citation
+}
+
+// Article holds a single-pass parse of a markdown article for both model and site layers.
+type Article struct {
+	Body         string
+	Sources      string
+	BodySpans    []Span
+	SourcesSpans []Span
+	Citations    []Citation
+}
+
+// ParseArticle extracts the Relevant source files block and scans all citations
+// and internal section links in one pass.
+func ParseArticle(raw string) *Article {
+	body, sources := ExtractRelevantSourceFiles(raw)
+	bodySpans := scanSpans(body)
+	var sourcesSpans []Span
+	if sources != "" {
+		sourcesSpans = scanSpans(sources)
+	}
+	var cits []Citation
+	for _, sp := range bodySpans {
+		cits = append(cits, sp.Citations...)
+	}
+	for _, sp := range sourcesSpans {
+		cits = append(cits, sp.Citations...)
+	}
+	return &Article{
+		Body:         body,
+		Sources:      sources,
+		BodySpans:    bodySpans,
+		SourcesSpans: sourcesSpans,
+		Citations:    cits,
+	}
+}
+
+// ParseArticles parses every article in a map once.
+func ParseArticles(articles map[string]string) map[string]*Article {
+	parsed := make(map[string]*Article, len(articles))
+	for slug, raw := range articles {
+		parsed[slug] = ParseArticle(raw)
+	}
+	return parsed
+}
+
+// RewriteSpans renders text by replacing matched spans according to fn.
+// Returning replaced=false leaves the original span text untouched.
+func RewriteSpans(text string, spans []Span, fn func(Span) (string, bool)) string {
+	if len(spans) == 0 {
+		return text
+	}
+	var out strings.Builder
+	copied := 0
+	changed := false
+	for _, sp := range spans {
+		repl, ok := fn(sp)
+		if !ok {
+			continue
+		}
+		if !changed {
+			out.Grow(len(text))
+			changed = true
+		}
+		out.WriteString(text[copied:sp.Start])
+		out.WriteString(repl)
+		copied = sp.End
+	}
+	if !changed {
+		return text
+	}
+	out.WriteString(text[copied:])
+	return out.String()
+}
+
+// RewriteSpansDual renders two variants of text in a single pass over spans.
+func RewriteSpansDual(text string, spans []Span, fn func(Span) (string, string, bool)) (string, string) {
+	if len(spans) == 0 {
+		return text, text
+	}
+	var outA, outB strings.Builder
+	copied := 0
+	changed := false
+	for _, sp := range spans {
+		ra, rb, ok := fn(sp)
+		if !ok {
+			continue
+		}
+		if !changed {
+			outA.Grow(len(text))
+			outB.Grow(len(text))
+			changed = true
+		}
+		seg := text[copied:sp.Start]
+		outA.WriteString(seg)
+		outA.WriteString(ra)
+		outB.WriteString(seg)
+		outB.WriteString(rb)
+		copied = sp.End
+	}
+	if !changed {
+		return text, text
+	}
+	rest := text[copied:]
+	outA.WriteString(rest)
+	outB.WriteString(rest)
+	return outA.String(), outB.String()
+}
+
 func lowerASCIIByte(b byte) byte {
 	if b >= 'A' && b <= 'Z' {
 		return b + ('a' - 'A')
@@ -199,52 +314,18 @@ func RewriteMarkdown(md string, fn func(c Citation) string) string {
 	}, true)
 }
 
-// RewriteMarkdownDual rewrites all code citations into two outputs in a single parse pass.
-func RewriteMarkdownDual(md string, fn func(c Citation) (string, string)) (string, string) {
-	var outA, outB strings.Builder
-	outA.Grow(len(md))
-	outB.Grow(len(md))
-
-	onMatch := func(cits []Citation) (string, string) {
-		if len(cits) == 1 {
-			return fn(cits[0])
-		}
-		var a, b strings.Builder
-		for i, c := range cits {
-			if i > 0 {
-				a.WriteByte(' ')
-				b.WriteByte(' ')
-			}
-			ra, rb := fn(c)
-			a.WriteString(ra)
-			b.WriteString(rb)
-		}
-		return a.String(), b.String()
-	}
-
-	scanLinesWithContext(md, func(line, nl, contextFile string, inFence bool) {
-		if inFence || strings.IndexByte(line, '[') == -1 {
-			outA.WriteString(line)
-			outA.WriteString(nl)
-			outB.WriteString(line)
-			outB.WriteString(nl)
-			return
-		}
-		ra, rb := scanLineDual(line, contextFile, onMatch)
-		outA.WriteString(ra)
-		outA.WriteString(nl)
-		outB.WriteString(rb)
-		outB.WriteString(nl)
-	})
-	return outA.String(), outB.String()
-}
-
 // CollectCitedFiles returns a sorted, deduplicated list of repo-relative file paths
 // cited across all provided articles.
 func CollectCitedFiles(articles map[string]string) []string {
+	return CollectCitedFilesFromArticles(ParseArticles(articles))
+}
+
+// CollectCitedFilesFromArticles returns a sorted, deduplicated list of repo-relative file paths
+// cited across pre-parsed articles.
+func CollectCitedFilesFromArticles(articles map[string]*Article) []string {
 	seen := make(map[string]struct{})
-	for _, md := range articles {
-		for _, c := range ParseMarkdown(md) {
+	for _, art := range articles {
+		for _, c := range art.Citations {
 			seen[c.Path] = struct{}{}
 		}
 	}
@@ -259,9 +340,15 @@ func CollectCitedFiles(articles map[string]string) []string {
 // CollectSnippets returns a sorted, deduplicated list of line-range snippets
 // cited across all provided articles.
 func CollectSnippets(articles map[string]string) []SnippetKey {
+	return CollectSnippetsFromArticles(ParseArticles(articles))
+}
+
+// CollectSnippetsFromArticles returns a sorted, deduplicated list of line-range snippets
+// cited across pre-parsed articles.
+func CollectSnippetsFromArticles(articles map[string]*Article) []SnippetKey {
 	seen := make(map[SnippetKey]struct{})
-	for _, md := range articles {
-		for _, c := range ParseMarkdown(md) {
+	for _, art := range articles {
+		for _, c := range art.Citations {
 			if c.Kind != KindRange {
 				continue
 			}
@@ -286,6 +373,66 @@ func CollectSnippets(articles map[string]string) []SnippetKey {
 		return out[i].EndLine < out[j].EndLine
 	})
 	return out
+}
+
+func scanSpans(md string) []Span {
+	var spans []Span
+	offset := 0
+	scanLinesWithContext(md, func(line, nl, contextFile string, inFence bool) {
+		lineOffset := offset
+		offset += len(line) + len(nl)
+		if inFence || strings.IndexByte(line, '[') == -1 {
+			return
+		}
+		i := 0
+		for i < len(line) {
+			if line[i] == '`' {
+				ticks := 0
+				for i+ticks < len(line) && line[i+ticks] == '`' {
+					ticks++
+				}
+				closeIdx := findClosingBackticks(line, i+ticks, ticks)
+				if closeIdx != -1 {
+					i = closeIdx + ticks
+					continue
+				}
+				i += ticks
+				continue
+			}
+			if line[i] == '!' && i+1 < len(line) && line[i+1] == '[' {
+				i += 2
+				continue
+			}
+			if line[i] == '[' {
+				label, href, end, ok := parseMarkdownLink(line, i)
+				if ok {
+					raw := line[i:end]
+					if cits := parseLinkCitation(raw, label, href, contextFile); len(cits) > 0 {
+						spans = append(spans, Span{
+							Start:     lineOffset + i,
+							End:       lineOffset + end,
+							Citations: cits,
+						})
+						i = end
+						continue
+					}
+					trimmedHref := strings.TrimSpace(href)
+					if strings.HasPrefix(trimmedHref, "#") && len(trimmedHref) > 1 {
+						spans = append(spans, Span{
+							Start:     lineOffset + i,
+							End:       lineOffset + end,
+							Label:     label,
+							SectionID: trimmedHref[1:],
+						})
+						i = end
+						continue
+					}
+				}
+			}
+			i++
+		}
+	})
+	return spans
 }
 
 func scanMarkdown(md string, onMatch func([]Citation) string, rewrite bool) string {
