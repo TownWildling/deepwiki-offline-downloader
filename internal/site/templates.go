@@ -3,7 +3,6 @@ package site
 import (
 	"html"
 	"html/template"
-	"net/url"
 	"strings"
 
 	"deepwiki-site/internal/schema"
@@ -40,6 +39,7 @@ type pageBaseData struct {
 	FirstURL     string
 	CodeURL      string
 	HasCodeCache bool
+	CacheMode    string
 	TOCHTML      template.HTML
 }
 
@@ -61,17 +61,15 @@ type codeFileSummary struct {
 	DataFile string `json:"data_file,omitempty"`
 	Language string `json:"language,omitempty"`
 	Lines    int    `json:"lines,omitempty"`
-	Cited    bool   `json:"cited"`
+	Cited    bool   `json:"cited,omitempty"`
 	Binary   bool   `json:"binary,omitempty"`
 }
 
 type codePageData struct {
 	pageBaseData
-	CacheMode        string
 	FilesCount       int
 	CitedFilesCount  int
-	SidebarListHTML  template.HTML
-	UncachedListHTML template.HTML
+	CachedCitedCount int
 	MissingCited     []string
 }
 
@@ -127,93 +125,6 @@ func writeTOCListHTML(b *strings.Builder, items []tocItem, activeSlug string) {
 		b.WriteString("\n  </li>")
 	}
 	b.WriteString("\n</ul>")
-}
-
-func writeHTMLEscaped(b *strings.Builder, s string) {
-	if !strings.ContainsAny(s, "&<>\"'") {
-		b.WriteString(s)
-		return
-	}
-	b.WriteString(html.EscapeString(s))
-}
-
-const upperHex = "0123456789ABCDEF"
-
-func writeQueryEscaped(b *strings.Builder, s string) {
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' {
-			b.WriteByte(c)
-		} else if c == ' ' {
-			b.WriteByte('+')
-		} else {
-			b.WriteByte('%')
-			b.WriteByte(upperHex[c>>4])
-			b.WriteByte(upperHex[c&15])
-		}
-	}
-}
-
-func renderCachedFilesSidebarHTML(codeURL string, files []codeFileSummary) template.HTML {
-	var b strings.Builder
-	b.Grow(len(files) * 280)
-	escCodeURL := html.EscapeString(codeURL)
-	for _, f := range files {
-		b.WriteString("\n          <li class=\"dw-file-item\" data-file-path=\"")
-		writeHTMLEscaped(&b, f.Path)
-		b.WriteString("\">\n            <a class=\"dw-file-link\" href=\"")
-		b.WriteString(escCodeURL)
-		b.WriteString("?file=")
-		writeQueryEscaped(&b, f.Path)
-		b.WriteString("\" data-code-file=\"")
-		writeHTMLEscaped(&b, f.Path)
-		b.WriteString("\">\n              <span class=\"dw-file-path\">")
-		writeHTMLEscaped(&b, f.Path)
-		b.WriteString("</span>")
-		if f.Cited {
-			b.WriteString("<span class=\"dw-cited-badge\">Cited</span>")
-		}
-		b.WriteString("\n            </a>\n          </li>")
-	}
-	return template.HTML(b.String())
-}
-
-func renderUncachedFilesSidebarHTML(codeURL string, citedFiles []string) template.HTML {
-	var b strings.Builder
-	b.Grow(len(citedFiles) * 200)
-	escCodeURL := html.EscapeString(codeURL)
-	for _, f := range citedFiles {
-		escPath := html.EscapeString(f)
-		qPath := url.QueryEscape(f)
-		b.WriteString("\n          <li class=\"dw-file-item\">\n            <a class=\"dw-file-link\" href=\"")
-		b.WriteString(escCodeURL)
-		b.WriteString("?file=")
-		b.WriteString(qPath)
-		b.WriteString("\" data-uncached-file=\"")
-		b.WriteString(escPath)
-		b.WriteString("\">\n              <span class=\"dw-file-path\">")
-		b.WriteString(escPath)
-		b.WriteString("</span>\n              <span class=\"dw-cited-badge\">Cited</span>\n            </a>\n          </li>")
-	}
-	return template.HTML(b.String())
-}
-
-func renderUncachedGHListHTML(owner, repo, commitHash string, citedFiles []string) template.HTML {
-	var b strings.Builder
-	b.Grow(len(citedFiles) * 220)
-	escPrefix := "gh api repos/" + html.EscapeString(owner) + "/" + html.EscapeString(repo) + "/contents/"
-	escSuffix := "?ref=" + html.EscapeString(commitHash) + " -q .content | base64 -d"
-	for _, f := range citedFiles {
-		escPath := html.EscapeString(f)
-		b.WriteString("\n          <li class=\"dw-uncached-item\">\n            <div class=\"dw-uncached-file-name\"><code>")
-		b.WriteString(escPath)
-		b.WriteString("</code></div>\n            <div class=\"dw-gh-block\">\n              <pre class=\"dw-gh-cmd\">")
-		b.WriteString(escPrefix)
-		b.WriteString(escPath)
-		b.WriteString(escSuffix)
-		b.WriteString("</pre>\n              <button type=\"button\" class=\"dw-copy-btn\" data-copy-prev>Copy</button>\n            </div>\n          </li>")
-	}
-	return template.HTML(b.String())
 }
 
 var (
@@ -276,7 +187,7 @@ const sharedTemplates = `{{define "head"}}
   <div class="dw-header-right">
     <a class="dw-header-link" href="{{.GitHubURL}}" target="_blank" rel="noopener noreferrer">GitHub</a>
     <a class="dw-header-link" href="{{.DeepWikiURL}}" target="_blank" rel="noopener noreferrer">DeepWiki</a>
-    <a class="dw-code-btn{{if .HasCodeCache}} dw-code-btn-cached{{end}}" href="{{.CodeURL}}">{{if .HasCodeCache}}Code cached{{else}}Code{{end}}</a>
+    <a class="dw-code-btn{{if .HasCodeCache}} dw-code-btn-cached{{end}}" href="{{.CodeURL}}">{{if eq .CacheMode "full"}}Full code{{else if eq .CacheMode "cited"}}Cited code{{else}}Code{{end}}</a>
     <button type="button" id="dw-theme-toggle" class="dw-theme-btn" aria-label="Toggle color theme" title="Toggle light/dark theme">Theme</button>
   </div>
 </header>
@@ -373,53 +284,64 @@ const articleHTMLTemplate = `<!DOCTYPE html>
 const codeHTMLTemplate = `<!DOCTYPE html>
 <html lang="en" class="dark">
 {{template "head" .}}
-<body data-base-path="{{.BasePath}}" data-has-code-cache="{{if .HasCodeCache}}true{{else}}false{{end}}" data-owner="{{.Owner}}" data-repo="{{.Repo}}" data-commit="{{.CommitHash}}" data-page="code">
+<body data-base-path="{{.BasePath}}" data-has-code-cache="{{if .HasCodeCache}}true{{else}}false{{end}}" data-cache-mode="{{.CacheMode}}" data-owner="{{.Owner}}" data-repo="{{.Repo}}" data-commit="{{.CommitHash}}" data-page="code">
   {{template "header" .}}
   <div class="dw-layout dw-code-layout">
     <aside class="dw-sidebar" id="dw-sidebar" aria-label="Repository files">
       <div class="dw-sidebar-section">
         <a class="dw-back-link" href="{{.FirstURL}}">&larr; Back to Wiki</a>
       </div>
-      {{- if .HasCodeCache}}
       <div class="dw-sidebar-section">
-        <div class="dw-otp-title">Cached files ({{.FilesCount}})</div>
-        <input type="search" id="dw-file-filter" class="dw-file-filter" placeholder="Filter files..." aria-label="Filter files">
-        <ul class="dw-file-list" id="dw-file-list">{{.SidebarListHTML}}
-        </ul>
-      </div>
-      {{- else}}
-      <div class="dw-sidebar-section">
+        {{- if eq .CacheMode "full"}}
+        <div class="dw-scope-tabs" role="tablist" aria-label="File scope">
+          <button type="button" class="dw-scope-tab active" data-scope="all" role="tab" aria-selected="true">All files <span class="dw-scope-count">{{.FilesCount}}</span></button>
+          <button type="button" class="dw-scope-tab" data-scope="cited" role="tab" aria-selected="false">Cited <span class="dw-scope-count">{{.CachedCitedCount}}</span></button>
+        </div>
+        {{- else if eq .CacheMode "cited"}}
+        <div class="dw-otp-title">Cited files ({{.FilesCount}})</div>
+        {{- else}}
         <div class="dw-otp-title">Cited files ({{.CitedFilesCount}})</div>
-        <ul class="dw-file-list">{{.SidebarListHTML}}
-        </ul>
+        {{- end}}
+        <input type="search" id="dw-file-filter" class="dw-file-filter" placeholder="Filter files..." autocomplete="off" aria-label="Filter files">
+        <div class="dw-file-tree" id="dw-file-tree" role="tree" aria-label="Files">
+          <div class="dw-tree-loading">Loading files...</div>
+        </div>
+        <noscript><div class="dw-tree-loading">Enable JavaScript to browse repository files.</div></noscript>
       </div>
-      {{- end}}
     </aside>
     <main class="dw-code-main">
       {{- if .HasCodeCache}}
       <div class="dw-code-viewer-header">
         <div class="dw-code-viewer-title">
           <span id="dw-viewer-path" class="dw-modal-path">Select a file</span>
-          <span id="dw-viewer-lang" class="dw-modal-lang"></span>
+          <span id="dw-viewer-lang" class="dw-modal-lang" hidden></span>
+          <span id="dw-viewer-cited" class="dw-cited-badge" hidden>Cited</span>
         </div>
         <span class="dw-code-meta">Mode: {{.CacheMode}} &middot; Commit {{.ShortCommit}}</span>
       </div>
       <div id="dw-code-viewer-body" class="dw-code-viewer-body">
-        <div class="dw-empty-state">Select a file from the sidebar to inspect syntax-highlighted source code.</div>
+        <div class="dw-empty-state">Select a file from the tree to inspect syntax-highlighted source code.</div>
       </div>
       {{- else}}
       <div class="dw-uncached-box">
         <h1>Source code is not cached on disk</h1>
         <p>This static site was built without a local code cache. Source files are not on disk in this build.</p>
-        <p>You can inspect repository files at commit <code>{{.CommitHash}}</code> using the GitHub CLI (<code>gh</code>):</p>
+        <div id="dw-uncached-selected" class="dw-uncached-selected" hidden>
+          <h2 id="dw-uncached-selected-title">Selected file</h2>
+          <p>Fetch this file at commit <code>{{.CommitHash}}</code> using the GitHub CLI (<code>gh</code>):</p>
+          <div class="dw-gh-block">
+            <pre class="dw-gh-cmd" id="dw-gh-selected-cmd"></pre>
+            <button type="button" class="dw-copy-btn" data-copy-target="dw-gh-selected-cmd">Copy</button>
+          </div>
+        </div>
+        <h2>Clone repository</h2>
+        <p>Inspect all repository files at commit <code>{{.CommitHash}}</code> using the GitHub CLI (<code>gh</code>):</p>
         <div class="dw-gh-block">
-          <pre class="dw-gh-cmd" id="dw-gh-selected-cmd">gh repo clone {{.Owner}}/{{.Repo}} &amp;&amp; cd {{.Repo}} &amp;&amp; git checkout {{.CommitHash}}</pre>
-          <button type="button" class="dw-copy-btn" data-copy-target="dw-gh-selected-cmd">Copy</button>
+          <pre class="dw-gh-cmd" id="dw-gh-clone-cmd">gh repo clone {{.Owner}}/{{.Repo}} &amp;&amp; cd {{.Repo}} &amp;&amp; git checkout {{.CommitHash}}</pre>
+          <button type="button" class="dw-copy-btn" data-copy-target="dw-gh-clone-cmd">Copy</button>
         </div>
         {{- if .CitedFilesCount}}
-        <h2>Cited source files</h2>
-        <ul class="dw-uncached-list">{{.UncachedListHTML}}
-        </ul>
+        <p class="dw-uncached-hint">Select any of the {{.CitedFilesCount}} cited files from the tree on the left to get its <code>gh api</code> command.</p>
         {{- end}}
       </div>
       {{- end}}

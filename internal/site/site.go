@@ -132,6 +132,9 @@ func Build(ctx context.Context, opts Options) error {
 	if hasCodeCache {
 		cacheMode = string(opts.Cache.Mode)
 		cachedFileCount = len(opts.Cache.AllFiles)
+		if opts.Cache.Mode == codecache.ModeCited {
+			cachedFileCount = len(opts.Cache.CitedFiles)
+		}
 		missingCited = opts.Cache.MissingCited
 	}
 	marker := siteCacheMarker{
@@ -186,6 +189,7 @@ func Build(ctx context.Context, opts Options) error {
 		FirstURL:     firstURL,
 		CodeURL:      codeURL,
 		HasCodeCache: hasCodeCache,
+		CacheMode:    cacheMode,
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -353,13 +357,10 @@ func Build(ctx context.Context, opts Options) error {
 		return fmt.Errorf("site: write code data: %w", err)
 	}
 
-	var sidebarListHTML, uncachedListHTML template.HTML
-	if hasCodeCache {
-		sidebarListHTML = renderCachedFilesSidebarHTML(codeURL, codeSummaries)
-	} else {
-		sidebarListHTML = renderUncachedFilesSidebarHTML(codeURL, citedFiles)
-		if len(citedFiles) > 0 {
-			uncachedListHTML = renderUncachedGHListHTML(manifest.Owner, manifest.Repo, manifest.CommitHash, citedFiles)
+	cachedCitedCount := 0
+	for _, f := range codeSummaries {
+		if f.Cited {
+			cachedCitedCount++
 		}
 	}
 
@@ -368,11 +369,9 @@ func Build(ctx context.Context, opts Options) error {
 	codeBase.TOCHTML = renderTOCHTML(tocTree, "")
 	codeData := codePageData{
 		pageBaseData:     codeBase,
-		CacheMode:        cacheMode,
 		FilesCount:       len(codeSummaries),
 		CitedFilesCount:  len(citedFiles),
-		SidebarListHTML:  sidebarListHTML,
-		UncachedListHTML: uncachedListHTML,
+		CachedCitedCount: cachedCitedCount,
 		MissingCited:     missingCited,
 	}
 	if err := renderToFile(filepath.Join(opts.OutDir, "code", "index.html"), codeTmpl, codeData); err != nil {
@@ -696,8 +695,20 @@ func writeCodeData(outDir string, manifest schema.Manifest, cache *codecache.Res
 
 		// Defer syntax highlighting to on-demand serving (/code-data/highlight)
 		// with raw /code/<path> fallback for pure static hosts.
-		idx.Files = make([]codeFileSummary, 0, len(cache.AllFiles))
-		for _, rel := range cache.AllFiles {
+		var indexedPaths []string
+		if cache.Mode == codecache.ModeCited {
+			indexedPaths = make([]string, 0, len(cache.CitedFiles))
+			for rel, ok := range cache.CitedFiles {
+				if ok {
+					indexedPaths = append(indexedPaths, rel)
+				}
+			}
+			sort.Strings(indexedPaths)
+		} else {
+			indexedPaths = cache.AllFiles
+		}
+		idx.Files = make([]codeFileSummary, 0, len(indexedPaths))
+		for _, rel := range indexedPaths {
 			idx.Files = append(idx.Files, codeFileSummary{
 				Path:     rel,
 				Language: highlight.LanguageForPath(rel),

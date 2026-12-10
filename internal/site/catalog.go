@@ -28,6 +28,7 @@ type SiteMeta struct {
 	SnippetCount int    `json:"snippet_count"`
 	CodeCache    string `json:"code_cache"`
 	CachedFiles  int    `json:"cached_files"`
+	CitedFiles   int    `json:"cited_files,omitempty"`
 	RelPath      string `json:"rel_path"`
 }
 
@@ -39,10 +40,11 @@ type CatalogOptions struct {
 
 type catalogEntry struct {
 	SiteMeta
-	WikiURL string
-	CodeURL string
-	LLMsURL string
-	HasCode bool
+	WikiURL   string
+	CodeURL   string
+	LLMsURL   string
+	HasCode   bool
+	CodeLabel string
 }
 
 type catalogPageData struct {
@@ -93,12 +95,25 @@ func BuildCatalog(ctx context.Context, opts CatalogOptions) ([]SiteMeta, error) 
 			rel = m.Owner + "/" + m.Repo
 		}
 		prefix := basePath + "/" + rel
+		hasCode := m.CodeCache != "" && m.CodeCache != "none"
+		codeLabel := "Wiki only"
+		switch m.CodeCache {
+		case "full":
+			if m.CitedFiles > 0 {
+				codeLabel = fmt.Sprintf("Full code (%d · %d cited)", m.CachedFiles, m.CitedFiles)
+			} else {
+				codeLabel = fmt.Sprintf("Full code (%d)", m.CachedFiles)
+			}
+		case "cited":
+			codeLabel = fmt.Sprintf("Cited code (%d)", m.CachedFiles)
+		}
 		entries = append(entries, catalogEntry{
-			SiteMeta: m,
-			WikiURL:  prefix + "/",
-			CodeURL:  prefix + "/code/",
-			LLMsURL:  prefix + "/llms.txt",
-			HasCode:  m.CodeCache != "" && m.CodeCache != "none",
+			SiteMeta:  m,
+			WikiURL:   prefix + "/",
+			CodeURL:   prefix + "/code/",
+			LLMsURL:   prefix + "/llms.txt",
+			HasCode:   hasCode,
+			CodeLabel: codeLabel,
 		})
 	}
 
@@ -249,9 +264,9 @@ const catalogHTMLTemplate = `<!DOCTYPE html>
           <span>{{.SnippetCount}} snippets</span>
           <span>&middot;</span>
           {{- if .HasCode}}
-          <span class="dw-catalog-cached">Code cached ({{.CachedFiles}})</span>
+          <span class="dw-catalog-cached">{{.CodeLabel}}</span>
           {{- else}}
-          <span>Wiki only</span>
+          <span>{{.CodeLabel}}</span>
           {{- end}}
         </div>
         <div class="dw-catalog-actions">

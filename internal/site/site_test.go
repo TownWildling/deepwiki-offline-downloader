@@ -212,12 +212,12 @@ func TestBuildWithCachedCode(t *testing.T) {
 		}
 	}
 
-	// 4. Title is owner/repo and Code button says "Code cached"
+	// 4. Title is owner/repo and Code button reflects full cache mode
 	if !strings.Contains(overviewHTML, `<a class="dw-brand" href="/wiki/1-overview/">sindresorhus/awesome</a>`) {
 		t.Errorf("header missing owner/repo brand title")
 	}
-	if !strings.Contains(overviewHTML, `>Code cached</a>`) {
-		t.Errorf("cached build must label code button 'Code cached'")
+	if !strings.Contains(overviewHTML, `>Full code</a>`) {
+		t.Errorf("full-cache build must label code button 'Full code'")
 	}
 	if !strings.Contains(overviewHTML, `href="https://github.com/sindresorhus/awesome"`) {
 		t.Errorf("header missing GitHub repo link")
@@ -316,8 +316,16 @@ func TestBuildWithCachedCode(t *testing.T) {
 	if mainFile.Language != "Go" || len(mainFile.Lines) < 5 {
 		t.Errorf("unexpected highlighted file payload: lang=%q lines=%d", mainFile.Language, len(mainFile.Lines))
 	}
-	if !strings.Contains(codeHTML, `Cached files (3)`) || !strings.Contains(codeHTML, `dw-cited-badge`) {
-		t.Errorf("cached /code/index.html missing file list or cited badge")
+	for _, want := range []string{
+		`data-scope="all"`,
+		`data-scope="cited"`,
+		`id="dw-file-tree"`,
+		`id="dw-file-filter"`,
+		`id="dw-viewer-cited"`,
+	} {
+		if !strings.Contains(codeHTML, want) {
+			t.Errorf("full-cache /code/index.html missing %q", want)
+		}
 	}
 
 	// 9. search-index.json
@@ -351,8 +359,8 @@ func TestBuildWithoutCodeCache(t *testing.T) {
 	overviewHTML := readFileString(t, filepath.Join(outDir, "wiki", "1-overview", "index.html"))
 	codeHTML := readFileString(t, filepath.Join(outDir, "code", "index.html"))
 
-	if strings.Contains(overviewHTML, "Code cached") {
-		t.Errorf("uncached build must NOT display 'Code cached' button label")
+	if strings.Contains(overviewHTML, "Full code") || strings.Contains(overviewHTML, "Cited code") {
+		t.Errorf("uncached build must NOT display cached code button label")
 	}
 	if !strings.Contains(overviewHTML, `>Code</a>`) {
 		t.Errorf("uncached build must label code button 'Code'")
@@ -361,18 +369,62 @@ func TestBuildWithoutCodeCache(t *testing.T) {
 		t.Errorf("uncached article HTML must mark data-has-code-cache=false")
 	}
 
-	// Uncached /code/index.html states files are not on disk, lists cited files, and names gh CLI
+	// Uncached /code/index.html states files are not on disk, renders lazy tree + filter, and names gh CLI
 	for _, want := range []string{
 		"not on disk",
 		"GitHub CLI",
 		"gh repo clone sindresorhus/awesome",
-		"gh api repos/sindresorhus/awesome/contents/lib/main.go",
-		"lib/main.go",
-		"README.md",
+		`id="dw-file-tree"`,
+		`id="dw-file-filter"`,
+		`id="dw-uncached-selected"`,
+		"Cited files (2)",
 	} {
 		if !strings.Contains(codeHTML, want) {
 			t.Errorf("uncached /code/index.html missing %q", want)
 		}
+	}
+	var codeIdx codeIndexJSON
+	if err := json.Unmarshal([]byte(readFileString(t, filepath.Join(outDir, "code-data", "index.json"))), &codeIdx); err != nil {
+		t.Fatalf("unmarshal uncached code-data/index.json: %v", err)
+	}
+	if codeIdx.Cached || len(codeIdx.CitedFiles) != 2 {
+		t.Fatalf("unexpected uncached code-data index: cached=%v cited=%v", codeIdx.Cached, codeIdx.CitedFiles)
+	}
+}
+
+func TestBuildWithCitedOnlyCodeCache(t *testing.T) {
+	outDir := t.TempDir()
+	archive := makeTestArchive()
+	cache := makeTestCache(t)
+	cache.Mode = codecache.ModeCited
+	// Simulate reusing a full-mode git cache where AllFiles also contains uncited files.
+	cache.AllFiles = []string{"README.md", "extra.txt", "lib/main.go"}
+
+	if err := Build(context.Background(), Options{
+		Archive: archive,
+		Cache:   cache,
+		OutDir:  outDir,
+	}); err != nil {
+		t.Fatalf("Build(ModeCited) failed: %v", err)
+	}
+
+	overviewHTML := readFileString(t, filepath.Join(outDir, "wiki", "1-overview", "index.html"))
+	codeHTML := readFileString(t, filepath.Join(outDir, "code", "index.html"))
+	if !strings.Contains(overviewHTML, `>Cited code</a>`) {
+		t.Errorf("cited-cache build must label code button 'Cited code'")
+	}
+	if !strings.Contains(codeHTML, "Cited files (2)") {
+		t.Errorf("cited-cache /code/index.html missing 'Cited files (2)' header")
+	}
+	if strings.Contains(codeHTML, `data-scope="all"`) {
+		t.Errorf("cited-cache /code/index.html should not show full-mode scope tabs")
+	}
+	var codeIdx codeIndexJSON
+	if err := json.Unmarshal([]byte(readFileString(t, filepath.Join(outDir, "code-data", "index.json"))), &codeIdx); err != nil {
+		t.Fatalf("unmarshal cited code-data/index.json: %v", err)
+	}
+	if len(codeIdx.Files) != 2 {
+		t.Errorf("cited-cache code-data/index.json should list only 2 cited files, got %d", len(codeIdx.Files))
 	}
 }
 

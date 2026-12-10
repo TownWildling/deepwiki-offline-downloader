@@ -15,6 +15,7 @@
 
   var basePath = sanitizeBasePath(body.getAttribute('data-base-path'));
   var hasCodeCache = body.getAttribute('data-has-code-cache') === 'true';
+  var cacheMode = body.getAttribute('data-cache-mode') || (hasCodeCache ? 'cited' : 'none');
   var repoOwner = body.getAttribute('data-owner') || '';
   var repoName = body.getAttribute('data-repo') || '';
   var commitHash = body.getAttribute('data-commit') || '';
@@ -549,17 +550,18 @@
 
   // --- Local Code Viewer Page (/code/) ---
   if (pageType === 'code') {
+    var treeEl = document.getElementById('dw-file-tree');
     var fileFilter = document.getElementById('dw-file-filter');
-    if (fileFilter) {
-      fileFilter.addEventListener('input', function () {
-        var q = fileFilter.value.trim().toLowerCase();
-        var items = document.querySelectorAll('#dw-file-list .dw-file-item');
-        items.forEach(function (li) {
-          var p = (li.getAttribute('data-file-path') || '').toLowerCase();
-          li.hidden = q !== '' && p.indexOf(q) === -1;
-        });
-      });
-    }
+    var scopeTabs = document.querySelectorAll('.dw-scope-tab');
+    var MAX_FILTER_RESULTS = 200;
+
+    var allEntries = [];
+    var citedEntries = [];
+    var entryByPath = Object.create(null);
+    var activeScope = 'all';
+    var activeFilePath = '';
+    var treeCache = Object.create(null);
+    var expandedDirs = Object.create(null);
 
     function parseLineRangeHash() {
       var h = window.location.hash || '';
@@ -570,27 +572,247 @@
       return { start: s, end: e >= s ? e : s };
     }
 
+    function getActiveEntries() {
+      if (cacheMode === 'full' && activeScope === 'cited') {
+        return citedEntries;
+      }
+      return allEntries;
+    }
+
+    function buildFileTree(entries) {
+      var root = { name: '', relPath: '', dirs: Object.create(null), files: [], totalFiles: 0, citedFiles: 0 };
+      for (var i = 0; i < entries.length; i++) {
+        var entry = entries[i];
+        var parts = entry.path.split('/');
+        var cur = root;
+        cur.totalFiles++;
+        if (entry.cited) cur.citedFiles++;
+        for (var j = 0; j < parts.length - 1; j++) {
+          var seg = parts[j];
+          var next = cur.dirs[seg];
+          if (!next) {
+            var rel = cur.relPath ? (cur.relPath + '/' + seg) : seg;
+            next = { name: seg, relPath: rel, dirs: Object.create(null), files: [], totalFiles: 0, citedFiles: 0 };
+            cur.dirs[seg] = next;
+          }
+          cur = next;
+          cur.totalFiles++;
+          if (entry.cited) cur.citedFiles++;
+        }
+        cur.files.push({ name: parts[parts.length - 1], path: entry.path, cited: !!entry.cited });
+      }
+      finalizeTreeNode(root, true);
+      return root;
+    }
+
+    function finalizeTreeNode(node, isRoot) {
+      var dirKeys = Object.keys(node.dirs);
+      var dirList = [];
+      for (var i = 0; i < dirKeys.length; i++) {
+        var child = node.dirs[dirKeys[i]];
+        var label = child.name;
+        while (child.files.length === 0) {
+          var subKeys = Object.keys(child.dirs);
+          if (subKeys.length !== 1) break;
+          child = child.dirs[subKeys[0]];
+          label += '/' + child.name;
+        }
+        child.label = label;
+        finalizeTreeNode(child, false);
+        dirList.push(child);
+      }
+      dirList.sort(function (a, b) {
+        return a.label.toLowerCase().localeCompare(b.label.toLowerCase());
+      });
+      node.files.sort(function (a, b) {
+        return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+      });
+      node.dirList = dirList;
+      if (isRoot) node.label = '';
+    }
+
+    function getTreeForScope(scope) {
+      if (!treeCache[scope]) {
+        var list = (cacheMode === 'full' && scope === 'cited') ? citedEntries : allEntries;
+        treeCache[scope] = buildFileTree(list);
+      }
+      return treeCache[scope];
+    }
+
+    function expandAncestorsForFile(relPath) {
+      if (!relPath) return;
+      var tree = getTreeForScope(activeScope);
+      var cur = tree;
+      while (cur && cur.dirList && cur.dirList.length) {
+        var matched = null;
+        for (var i = 0; i < cur.dirList.length; i++) {
+          var d = cur.dirList[i];
+          if (relPath.indexOf(d.relPath + '/') === 0) {
+            matched = d;
+            break;
+          }
+        }
+        if (!matched) break;
+        expandedDirs[matched.relPath] = true;
+        cur = matched;
+      }
+    }
+
+    function showCitedDot() {
+      return cacheMode === 'full' && activeScope === 'all';
+    }
+
+    function renderTreeNodes(node, depth, out) {
+      var showDot = showCitedDot();
+      for (var i = 0; i < node.dirList.length; i++) {
+        var d = node.dirList[i];
+        var isOpen = !!expandedDirs[d.relPath];
+        var title = d.relPath + ' (' + d.totalFiles + (d.totalFiles === 1 ? ' file' : ' files') +
+          (showDot && d.citedFiles > 0 ? ', ' + d.citedFiles + ' cited' : '') + ')';
+        out.push(
+          '<button type="button" class="dw-tree-row dw-tree-dir' + (isOpen ? ' open' : '') + '"' +
+          ' data-dir-path="' + escapeHTML(d.relPath) + '"' +
+          ' role="treeitem" aria-expanded="' + (isOpen ? 'true' : 'false') + '"' +
+          ' style="--dw-depth:' + depth + '" title="' + escapeHTML(title) + '">' +
+          '<span class="dw-tree-chevron" aria-hidden="true">' + (isOpen ? '&#9662;' : '&#9656;') + '</span>' +
+          '<span class="dw-tree-label">' + escapeHTML(d.label) + '</span>' +
+          (showDot && d.citedFiles > 0 ? '<span class="dw-cited-dot" title="Contains cited files"></span>' : '') +
+          '<span class="dw-tree-count">' + d.totalFiles + '</span>' +
+          '</button>'
+        );
+        if (isOpen) {
+          renderTreeNodes(d, depth + 1, out);
+        }
+      }
+      for (var j = 0; j < node.files.length; j++) {
+        var f = node.files[j];
+        var isActive = f.path === activeFilePath;
+        var href = basePath + '/code/?file=' + encodeURIComponent(f.path);
+        out.push(
+          '<a class="dw-tree-row dw-tree-file' + (isActive ? ' active' : '') + '"' +
+          ' href="' + escapeHTML(href) + '" data-code-file="' + escapeHTML(f.path) + '"' +
+          ' role="treeitem" style="--dw-depth:' + depth + '" title="' + escapeHTML(f.path) + '">' +
+          '<span class="dw-tree-label">' + escapeHTML(f.name) + '</span>' +
+          (showDot && f.cited ? '<span class="dw-cited-dot" title="Cited in wiki"></span>' : '') +
+          '</a>'
+        );
+      }
+    }
+
+    function renderFilteredList(query) {
+      var q = query.trim().toLowerCase();
+      var list = getActiveEntries();
+      var nameMatches = [];
+      var pathMatches = [];
+      for (var i = 0; i < list.length; i++) {
+        var entry = list[i];
+        var low = entry.path.toLowerCase();
+        var idx = low.indexOf(q);
+        if (idx === -1) continue;
+        var slash = low.lastIndexOf('/');
+        if (low.indexOf(q, slash + 1) !== -1) {
+          nameMatches.push(entry);
+        } else {
+          pathMatches.push(entry);
+        }
+      }
+      var totalMatches = nameMatches.length + pathMatches.length;
+      if (totalMatches === 0) {
+        treeEl.innerHTML = '<div class="dw-tree-empty">No matching files.</div>';
+        return;
+      }
+      var combined = nameMatches.concat(pathMatches);
+      var limit = Math.min(combined.length, MAX_FILTER_RESULTS);
+      var showDot = showCitedDot();
+      var out = [];
+      for (var k = 0; k < limit; k++) {
+        var item = combined[k];
+        var sIdx = item.path.lastIndexOf('/');
+        var base = sIdx === -1 ? item.path : item.path.slice(sIdx + 1);
+        var dir = sIdx === -1 ? '' : item.path.slice(0, sIdx);
+        var isActive = item.path === activeFilePath;
+        var href = basePath + '/code/?file=' + encodeURIComponent(item.path);
+        out.push(
+          '<a class="dw-tree-row dw-tree-match' + (isActive ? ' active' : '') + '"' +
+          ' href="' + escapeHTML(href) + '" data-code-file="' + escapeHTML(item.path) + '"' +
+          ' title="' + escapeHTML(item.path) + '">' +
+          '<span class="dw-tree-match-text">' +
+            '<span class="dw-tree-match-name">' + escapeHTML(base) + '</span>' +
+            (dir ? '<span class="dw-tree-match-dir">' + escapeHTML(dir) + '</span>' : '') +
+          '</span>' +
+          (showDot && item.cited ? '<span class="dw-cited-dot" title="Cited in wiki"></span>' : '') +
+          '</a>'
+        );
+      }
+      if (totalMatches > limit) {
+        out.push('<div class="dw-tree-truncated">Showing ' + limit + ' of ' + totalMatches + ' matches. Refine filter to narrow results.</div>');
+      }
+      treeEl.innerHTML = out.join('');
+    }
+
+    function renderSidebar() {
+      if (!treeEl) return;
+      var q = fileFilter ? fileFilter.value.trim() : '';
+      if (q) {
+        renderFilteredList(q);
+        return;
+      }
+      var list = getActiveEntries();
+      if (list.length === 0) {
+        treeEl.innerHTML = '<div class="dw-tree-empty">No files available.</div>';
+        return;
+      }
+      var tree = getTreeForScope(activeScope);
+      var out = [];
+      renderTreeNodes(tree, 0, out);
+      treeEl.innerHTML = out.join('');
+    }
+
+    function updateActiveLinkInDOM(relPath) {
+      if (!treeEl) return;
+      treeEl.querySelectorAll('.dw-tree-row.active').forEach(function (el) {
+        el.classList.remove('active');
+      });
+      if (!relPath) return;
+      var links = treeEl.querySelectorAll('a[data-code-file]');
+      for (var i = 0; i < links.length; i++) {
+        if (links[i].getAttribute('data-code-file') === relPath) {
+          links[i].classList.add('active');
+          break;
+        }
+      }
+    }
+
     function showCodeViewerFile(relPath, startLine, endLine) {
+      activeFilePath = relPath;
       var pathEl = document.getElementById('dw-viewer-path');
       var langEl = document.getElementById('dw-viewer-lang');
+      var citedEl = document.getElementById('dw-viewer-cited');
       var viewerBody = document.getElementById('dw-code-viewer-body');
       if (!pathEl || !viewerBody) return;
 
       pathEl.textContent = relPath;
-      if (langEl) langEl.textContent = '';
+      if (langEl) {
+        langEl.textContent = '';
+        langEl.hidden = true;
+      }
+      if (citedEl) {
+        var meta = entryByPath[relPath];
+        citedEl.hidden = !(cacheMode === 'full' && meta && meta.cited);
+      }
       viewerBody.innerHTML = '<div class="dw-empty-state">Loading source...</div>';
-
-      document.querySelectorAll('.dw-file-link').forEach(function (a) {
-        a.classList.toggle('active', a.getAttribute('data-code-file') === relPath);
-      });
+      updateActiveLinkInDOM(relPath);
 
       loadCodeFile(relPath).then(function (fileData) {
         if (!fileData) {
-          if (langEl) langEl.textContent = 'Not found';
+          if (langEl) { langEl.textContent = 'Not found'; langEl.hidden = false; }
           viewerBody.innerHTML = '<div class="dw-empty-state">File not found in local code cache.</div>';
           return;
         }
-        if (langEl) langEl.textContent = fileData.language || 'Plain Text';
+        if (langEl) {
+          langEl.textContent = fileData.language || 'Plain Text';
+          langEl.hidden = false;
+        }
         if (fileData.binary) {
           viewerBody.innerHTML = '<div class="dw-empty-state">Binary file cannot be rendered as text.</div>';
           return;
@@ -603,36 +825,140 @@
       });
     }
 
-    if (hasCodeCache) {
+    function showUncachedFile(relPath, startLine, endLine) {
+      activeFilePath = relPath;
+      updateActiveLinkInDOM(relPath);
+      var box = document.getElementById('dw-uncached-selected');
+      var titleEl = document.getElementById('dw-uncached-selected-title');
+      var cmdEl = document.getElementById('dw-gh-selected-cmd');
+      if (!box || !cmdEl) return;
+      if (titleEl) {
+        var rangeSuffix = startLine > 0 ? (endLine > startLine ? ' (L' + startLine + '-L' + endLine + ')' : ' (L' + startLine + ')') : '';
+        titleEl.textContent = relPath + rangeSuffix;
+      }
+      cmdEl.textContent = buildGHCommand(relPath, startLine, endLine);
+      box.hidden = false;
+    }
+
+    function pickInitialFile(entries) {
+      for (var i = 0; i < entries.length; i++) {
+        var low = entries[i].path.toLowerCase();
+        if (low === 'readme.md' || low === 'readme.txt' || low === 'readme') {
+          return entries[i].path;
+        }
+      }
+      if (entries.length > 0 && entries.length <= 30) {
+        return entries[0].path;
+      }
+      return '';
+    }
+
+    if (scopeTabs.length) {
+      scopeTabs.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var nextScope = btn.getAttribute('data-scope') || 'all';
+          if (nextScope === activeScope) return;
+          activeScope = nextScope;
+          scopeTabs.forEach(function (t) {
+            var on = t === btn;
+            t.classList.toggle('active', on);
+            t.setAttribute('aria-selected', on ? 'true' : 'false');
+          });
+          if (activeFilePath) expandAncestorsForFile(activeFilePath);
+          renderSidebar();
+        });
+      });
+    }
+
+    if (fileFilter) {
+      fileFilter.addEventListener('input', function () {
+        renderSidebar();
+      });
+    }
+
+    if (treeEl) {
+      treeEl.addEventListener('click', function (e) {
+        var dirBtn = e.target.closest('button[data-dir-path]');
+        if (dirBtn) {
+          var dirPath = dirBtn.getAttribute('data-dir-path');
+          if (expandedDirs[dirPath]) {
+            delete expandedDirs[dirPath];
+          } else {
+            expandedDirs[dirPath] = true;
+          }
+          renderSidebar();
+          return;
+        }
+        var fileLink = e.target.closest('a[data-code-file]');
+        if (!fileLink) return;
+        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+        e.preventDefault();
+        var p = fileLink.getAttribute('data-code-file');
+        window.history.replaceState(null, '', basePath + '/code/?file=' + encodeURIComponent(p));
+        if (hasCodeCache) {
+          showCodeViewerFile(p, 0, 0);
+        } else {
+          showUncachedFile(p, 0, 0);
+        }
+      });
+    }
+
+    loadCodeIndex().then(function (idx) {
+      if (!idx) {
+        if (treeEl) treeEl.innerHTML = '<div class="dw-tree-empty">Failed to load file index.</div>';
+        return;
+      }
+      if (hasCodeCache && Array.isArray(idx.files)) {
+        allEntries = idx.files.map(function (f) {
+          var entry = { path: f.path, language: f.language || '', cited: !!f.cited };
+          entryByPath[entry.path] = entry;
+          return entry;
+        });
+        citedEntries = allEntries.filter(function (f) { return f.cited; });
+      } else if (Array.isArray(idx.cited_files)) {
+        allEntries = idx.cited_files.map(function (p) {
+          var entry = { path: p, language: '', cited: true };
+          entryByPath[entry.path] = entry;
+          return entry;
+        });
+        citedEntries = allEntries;
+      }
+
       var params = new URLSearchParams(window.location.search);
       var requestedFile = params.get('file');
       var range = parseLineRangeHash();
-      if (requestedFile) {
-        showCodeViewerFile(requestedFile, range.start, range.end);
-      } else {
-        var firstLink = document.querySelector('#dw-file-list .dw-file-link');
-        if (firstLink) {
-          showCodeViewerFile(firstLink.getAttribute('data-code-file'), 0, 0);
+
+      if (allEntries.length <= 30) {
+        var smallTree = getTreeForScope(activeScope);
+        for (var i = 0; i < smallTree.dirList.length; i++) {
+          expandedDirs[smallTree.dirList[i].relPath] = true;
         }
       }
 
-      document.addEventListener('click', function (e) {
-        var link = e.target.closest('a[data-code-file]');
-        if (!link) return;
-        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-        e.preventDefault();
-        var p = link.getAttribute('data-code-file');
-        window.history.replaceState(null, '', basePath + '/code/?file=' + encodeURIComponent(p));
-        showCodeViewerFile(p, 0, 0);
-      });
-    } else {
-      var paramsUncached = new URLSearchParams(window.location.search);
-      var uncachedFile = paramsUncached.get('file');
-      var cmdEl = document.getElementById('dw-gh-selected-cmd');
-      if (uncachedFile && cmdEl) {
-        var r = parseLineRangeHash();
-        cmdEl.textContent = buildGHCommand(uncachedFile, r.start, r.end);
+      if (requestedFile) {
+        activeFilePath = requestedFile;
+        expandAncestorsForFile(requestedFile);
+        renderSidebar();
+        if (hasCodeCache) {
+          showCodeViewerFile(requestedFile, range.start, range.end);
+        } else {
+          showUncachedFile(requestedFile, range.start, range.end);
+        }
+      } else if (hasCodeCache) {
+        var initial = pickInitialFile(allEntries);
+        if (initial) {
+          activeFilePath = initial;
+          expandAncestorsForFile(initial);
+          renderSidebar();
+          showCodeViewerFile(initial, 0, 0);
+        } else {
+          renderSidebar();
+        }
+      } else {
+        renderSidebar();
       }
-    }
+    }).catch(function () {
+      if (treeEl) treeEl.innerHTML = '<div class="dw-tree-empty">Failed to load file index.</div>';
+    });
   }
 })();

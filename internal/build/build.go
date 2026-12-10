@@ -146,6 +146,7 @@ func Wiki(ctx context.Context, opts WikiOptions) (*WikiResult, error) {
 			SnippetCount: summary.SnippetCount,
 			CodeCache:    string(cacheRes.Mode),
 			CachedFiles:  summary.CachedFileCount,
+			CitedFiles:   summary.CitedFileCount,
 			RelPath:      relPath,
 		}); err != nil {
 			return nil, fmt.Errorf("write site metadata for %s: %w", archive.Manifest.Title, err)
