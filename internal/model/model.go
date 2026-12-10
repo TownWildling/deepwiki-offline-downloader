@@ -261,8 +261,8 @@ func writeArticlesAndFull(
 					}
 				}
 				node := flatTOC[idx]
-				raw := tocArticles[node.Slug]
-				rewrittenMD, rewrittenFull, snips := rewriteArticleDual(raw, idToSlug, cache, hasCache)
+				art := tocArticles[node.Slug]
+				rewrittenMD, rewrittenFull := rewriteArticleDual(art, idToSlug, cache, hasCache)
 				outPath := filepath.Join(mdDir, node.Slug+".md")
 				if err := os.WriteFile(outPath, []byte(rewrittenMD), 0o644); err != nil {
 					errMu.Lock()
@@ -273,7 +273,6 @@ func writeArticlesAndFull(
 					return
 				}
 				fullParts[idx] = rewrittenFull
-				articleSnippets[idx] = snips
 			}
 		}()
 	}
@@ -312,44 +311,18 @@ func writeArticlesAndFull(
 		return nil, fmt.Errorf("model: write llms-full.txt: %w", err)
 	}
 
-	seen := make(map[citation.SnippetKey]struct{})
-	for _, list := range articleSnippets {
-		for _, k := range list {
-			seen[k] = struct{}{}
-		}
-	}
-	snippets := make([]citation.SnippetKey, 0, len(seen))
-	for k := range seen {
-		snippets = append(snippets, k)
-	}
-	sort.Slice(snippets, func(i, j int) bool {
-		if snippets[i].Path != snippets[j].Path {
-			return snippets[i].Path < snippets[j].Path
-		}
-		if snippets[i].StartLine != snippets[j].StartLine {
-			return snippets[i].StartLine < snippets[j].StartLine
-		}
-		return snippets[i].EndLine < snippets[j].EndLine
-	})
-	return snippets, nil
+	return citation.CollectSnippetsFromArticles(tocArticles), nil
 }
 
 func rewriteArticleDual(
-	raw string,
+	art *citation.Article,
 	idToSlug map[string]string,
 	cache *codecache.Result,
 	hasCache bool,
-) (string, string, []citation.SnippetKey) {
-	bodyMD, sourcesMD := citation.ExtractRelevantSourceFiles(raw)
-	var snips []citation.SnippetKey
-	mdOut, fullOut := citation.RewriteMarkdownDual(bodyMD, func(c citation.Citation) (string, string) {
+) (string, string) {
+	formatCitation := func(c citation.Citation) (string, string) {
 		switch c.Kind {
 		case citation.KindRange:
-			snips = append(snips, citation.SnippetKey{
-				Path:      c.Path,
-				StartLine: c.StartLine,
-				EndLine:   c.EndLine,
-			})
 			base := path.Base(c.Path)
 			startStr := strconv.Itoa(c.StartLine)
 			endStr := strconv.Itoa(c.EndLine)
@@ -374,121 +347,32 @@ func rewriteArticleDual(
 		default:
 			return c.Raw, c.Raw
 		}
+	}
+
+	return citation.RewriteSpansDual(art.Body, art.BodySpans, func(sp citation.Span) (string, string, bool) {
+		if sp.SectionID != "" {
+			slug, found := idToSlug[sp.SectionID]
+			if !found {
+				return "", "", false
+			}
+			return "[" + sp.Label + "](" + slug + ".md)", "[" + sp.Label + "](md/" + slug + ".md)", true
+		}
+		if len(sp.Citations) == 1 {
+			a, b := formatCitation(sp.Citations[0])
+			return a, b, true
+		}
+		var a, b strings.Builder
+		for i, c := range sp.Citations {
+			if i > 0 {
+				a.WriteByte(' ')
+				b.WriteByte(' ')
+			}
+			ra, rb := formatCitation(c)
+			a.WriteString(ra)
+			b.WriteString(rb)
+		}
+		return a.String(), b.String(), true
 	})
-	if sourcesMD != "" {
-		for _, c := range citation.ParseMarkdown(sourcesMD) {
-			if c.Kind == citation.KindRange {
-				snips = append(snips, citation.SnippetKey{
-					Path:      c.Path,
-					StartLine: c.StartLine,
-					EndLine:   c.EndLine,
-				})
-			}
-		}
-	}
-	return rewriteSectionLinks(mdOut, idToSlug, ""), rewriteSectionLinks(fullOut, idToSlug, "md/"), snips
-}
-
-func rewriteSectionLinks(md string, idToSlug map[string]string, articlePrefix string) string {
-	if len(idToSlug) == 0 || !strings.Contains(md, "#") || !strings.Contains(md, "](") {
-		return md
-	}
-	var out strings.Builder
-	out.Grow(len(md))
-
-	var fenceChar byte
-	var fenceLen int
-
-	i := 0
-	for i < len(md) {
-		lineEnd := strings.IndexByte(md[i:], '\n')
-		var line, nl string
-		if lineEnd == -1 {
-			line = md[i:]
-			i = len(md)
-		} else {
-			line = md[i : i+lineEnd]
-			nl = "\n"
-			i += lineEnd + 1
-		}
-
-		trimmedCR := strings.TrimSuffix(line, "\r")
-		if fenceChar != 0 {
-			if isClosingFence(trimmedCR, fenceChar, fenceLen) {
-				fenceChar = 0
-				fenceLen = 0
-			}
-			out.WriteString(line)
-			out.WriteString(nl)
-			continue
-		}
-
-		if ch, n := openingFence(trimmedCR); n > 0 {
-			fenceChar = ch
-			fenceLen = n
-			out.WriteString(line)
-			out.WriteString(nl)
-			continue
-		}
-
-		if strings.IndexByte(line, '#') != -1 && strings.Contains(line, "](") {
-			out.WriteString(rewriteSectionLinksLine(line, idToSlug, articlePrefix))
-		} else {
-			out.WriteString(line)
-		}
-		out.WriteString(nl)
-	}
-	return out.String()
-}
-
-func rewriteSectionLinksLine(line string, idToSlug map[string]string, articlePrefix string) string {
-	var out strings.Builder
-	out.Grow(len(line))
-
-	i := 0
-	for i < len(line) {
-		if line[i] == '`' {
-			ticks := 0
-			for i+ticks < len(line) && line[i+ticks] == '`' {
-				ticks++
-			}
-			closeIdx := findClosingBackticks(line, i+ticks, ticks)
-			if closeIdx != -1 {
-				end := closeIdx + ticks
-				out.WriteString(line[i:end])
-				i = end
-				continue
-			}
-			out.WriteString(line[i : i+ticks])
-			i += ticks
-			continue
-		}
-
-		if line[i] == '!' && i+1 < len(line) && line[i+1] == '[' {
-			out.WriteString("![")
-			i += 2
-			continue
-		}
-
-		if line[i] == '[' {
-			label, href, end, ok := parseMarkdownLink(line, i)
-			if ok {
-				trimmedHref := strings.TrimSpace(href)
-				if strings.HasPrefix(trimmedHref, "#") {
-					id := strings.TrimPrefix(trimmedHref, "#")
-					if slug, found := idToSlug[id]; found {
-						fmt.Fprintf(&out, "[%s](%s%s.md)", label, articlePrefix, slug)
-						i = end
-						continue
-					}
-				}
-			}
-		}
-
-		out.WriteByte(line[i])
-		i++
-	}
-	return out.String()
 }
 
 func writeSnippets(
