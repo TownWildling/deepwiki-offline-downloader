@@ -30,7 +30,7 @@ Inspection of `https://deepwiki.com/sindresorhus/awesome` on 2026-12-08 establis
 2. **Builder (`cmd/deepwiki-site`, `internal/...`)**: Single cross-platform Go binary with `build` and `serve` subcommands.
    - `internal/schema`: Canonical Go types and validation for `manifest.json` and archive reading (directory or `.zip`).
    - `internal/citation`: Pure parser for DeepWiki citation shapes and short relative `#L` links, plus deduplicated snippet extraction.
-   - `internal/codecache`: Git sparse-checkout (`--code`) and full-clone (`--full-code`) cache manager with atomic cleanup on failure and missing-file warnings.
+   - `internal/codecache`: Git cache for repository source. `--code` stores only cited files (sparse checkout). `--full-code` (shallow full mode) fetches only the archived commit (`--depth=1`). If that fetch fails, the builder clones the repository and runs `git checkout` for the same commit. A failed operation removes the partial cache. Missing cited files produce warnings.
    - `internal/model`: Static model-layer emitter (`/llms.txt`, `/llms-full.txt`, `/md/<slug>.md`, `/snippets/<path>/L<start>-L<end>.md`, `/code/<path>`, `/code-index.txt`).
    - `internal/site`: Static human-site generator using Go `html/template`, Goldmark, Chroma, bundled Geist / Geist Mono fonts, bundled Mermaid JS, client-side search index (`search-index.json`), interactive code popup, and local code viewer page.
    - `internal/server`: Static HTTP server (`serve`) with UTF-8 MIME types for `.md`/`.txt`, automatic next-free-port binding, readiness check, and optional browser launch.

@@ -89,7 +89,7 @@ Without positional arguments, `build` reads all `.zip` archives in `./archives` 
 | `-o`, `--output <dir>` | `./dist` | Output directory |
 | `--single` | `false` | Build one archive at the output root instead of `<out>/<owner>/<repo>/` |
 | `--code` | `false` | Cache cited source files via `git` sparse checkout |
-| `--full-code` | `false` | Cache the full repository at the archived commit |
+| `--full-code` | `false` | Cache every file at the archived commit (shallow full mode) |
 | `--refresh` | `false` | Re-fetch the local git cache even if it already exists |
 | `--base-path <path>` | `""` | URL prefix for subpath hosting |
 | `--cache-dir <dir>` | OS user cache | Override the local git cache directory |
@@ -99,6 +99,8 @@ Without positional arguments, `build` reads all `.zip` archives in `./archives` 
 | `--no-open` | `false` | Do not open the browser when `--serve` is set |
 | `-v`, `--verbose` | `false` | Show git progress, build timings, and missing cited files |
 | `-h`, `--help` | — | Show command help |
+
+`--full-code` uses shallow full mode. The builder fetches only the archived commit with `git fetch --depth=1`. The cache contains every file at that commit. The builder does not download older commits. If that fetch fails, the builder clones the repository. Then the builder runs `git checkout` for the same commit.
 
 `build` stops at the first archive that fails. Archives that already completed stay in the output directory. In library mode, `deepwiki-site` does not update the root catalog after that stop. Fix the failed archive. Then run the command again.
 
