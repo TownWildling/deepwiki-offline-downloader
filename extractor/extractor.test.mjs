@@ -495,3 +495,41 @@ test('parseWikiFromHtml locates wiki payloads nested inside wrapped RSC rows', (
     assert.equal(parsed.pages[0].content, '# Wrapped\n');
   }
 });
+
+test('parseWikiFromHtml skips decoy metadata/pages and non-payload wiki objects', () => {
+  const realWiki = {
+    metadata: { repo_full_name: 'sindresorhus/awesome', commit_hash: 'abc1234' },
+    pages: [{ page_plan: { id: '1', title: 'Overview' }, content: '# Real\n' }],
+  };
+  const directPageWiki = {
+    metadata: { repo_full_name: 'sindresorhus/awesome', commit_hash: 'abc1234' },
+    pages: [{ id: '1', title: 'Overview', content: '# Real\n' }],
+  };
+  const decoyBeforeReal = [
+    {
+      props: { metadata: { note: 'not a wiki' }, pages: ['not-objects'] },
+      data: { wiki: realWiki },
+    },
+    {
+      wiki: { title: 'decoy', pages: [{ id: '1' }] },
+      payload: realWiki,
+    },
+    {
+      props: { metadata: { note: 'not a wiki' }, pages: [] },
+      data: directPageWiki,
+    },
+  ];
+
+  for (const row of decoyBeforeReal) {
+    const html = wrapNextFHtml([`14:${JSON.stringify(row)}\n`]);
+    const parsed = extractor.parseWikiFromHtml(html);
+    assert.equal(parsed.metadata.repo_full_name, 'sindresorhus/awesome');
+    assert.equal(parsed.pages.length, 1);
+    assert.equal(parsed.pages[0].content, '# Real\n');
+  }
+
+  const decoyOnlyHtml = wrapNextFHtml([
+    `14:${JSON.stringify({ metadata: { note: 'not a wiki' }, pages: ['not-objects'] })}\n`,
+  ]);
+  assert.throws(() => extractor.parseWikiFromHtml(decoyOnlyHtml), /Could not locate DeepWiki payload/);
+});

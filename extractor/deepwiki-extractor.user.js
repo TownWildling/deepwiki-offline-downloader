@@ -120,8 +120,21 @@
     return { textChunks, jsonRows };
   }
 
+  function isWikiPage(entry) {
+    if (!entry || typeof entry !== 'object' || typeof entry.content !== 'string') return false;
+    const plan = entry.page_plan && typeof entry.page_plan === 'object' ? entry.page_plan : entry;
+    return plan.id !== undefined && plan.id !== null && String(plan.id).trim() !== '';
+  }
+
   function isWikiPayload(obj) {
-    return Boolean(obj && typeof obj === 'object' && obj.metadata && Array.isArray(obj.pages));
+    return Boolean(
+      obj &&
+      typeof obj === 'object' &&
+      obj.metadata &&
+      typeof obj.metadata === 'object' &&
+      Array.isArray(obj.pages) &&
+      obj.pages.some(isWikiPage)
+    );
   }
 
   /**
@@ -138,7 +151,7 @@
       }
       return null;
     }
-    if (node.wiki && typeof node.wiki === 'object' && Array.isArray(node.wiki.pages)) {
+    if (isWikiPayload(node.wiki)) {
       return node.wiki;
     }
     if (isWikiPayload(node)) {
