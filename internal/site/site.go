@@ -20,6 +20,7 @@ import (
 
 	"deepwiki-site/internal/citation"
 	"deepwiki-site/internal/codecache"
+	"deepwiki-site/internal/highlight"
 	"deepwiki-site/internal/schema"
 
 	"github.com/yuin/goldmark"
@@ -97,13 +98,6 @@ type codeIndexJSON struct {
 	MissingCited []string          `json:"missing_cited,omitempty"`
 }
 
-type codeFileJSON struct {
-	Path     string   `json:"path"`
-	Language string   `json:"language"`
-	Lines    []string `json:"lines"`
-	Binary   bool     `json:"binary"`
-}
-
 // Build generates the complete static HTML site into opts.OutDir.
 func Build(ctx context.Context, opts Options) error {
 	if err := ctx.Err(); err != nil {
@@ -156,7 +150,7 @@ func Build(ctx context.Context, opts Options) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	chromaCSS, err := generateChromaCSS()
+	chromaCSS, err := highlight.GenerateChromaCSS()
 	if err != nil {
 		return fmt.Errorf("site: generate chroma css: %w", err)
 	}

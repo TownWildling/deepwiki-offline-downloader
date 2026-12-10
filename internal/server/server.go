@@ -18,8 +18,8 @@ import (
 	"syscall"
 	"time"
 
+	"deepwiki-site/internal/highlight"
 	"deepwiki-site/internal/schema"
-	"deepwiki-site/internal/site"
 )
 
 const (
@@ -115,7 +115,7 @@ func serveOnDemandHighlight(w http.ResponseWriter, r *http.Request, absRoot, cle
 		http.NotFound(w, r)
 		return
 	}
-	payload, err := site.HighlightCodeFile(cleanedRel, raw)
+	payload, err := highlight.CodeFile(cleanedRel, raw)
 	if err != nil {
 		http.Error(w, "failed to highlight file", http.StatusInternalServerError)
 		return

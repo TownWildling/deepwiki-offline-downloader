@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"deepwiki-site/internal/codecache"
+	"deepwiki-site/internal/highlight"
 	"deepwiki-site/internal/schema"
 )
 
@@ -304,11 +305,11 @@ func TestBuildWithCachedCode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read cached lib/main.go: %v", err)
 	}
-	payloadBytes, err := HighlightCodeFile("lib/main.go", rawMain)
+	payloadBytes, err := highlight.CodeFile("lib/main.go", rawMain)
 	if err != nil {
-		t.Fatalf("HighlightCodeFile failed: %v", err)
+		t.Fatalf("highlight.CodeFile failed: %v", err)
 	}
-	var mainFile codeFileJSON
+	var mainFile highlight.CodeFileJSON
 	if err := json.Unmarshal(payloadBytes, &mainFile); err != nil {
 		t.Fatalf("unmarshal highlighted payload: %v", err)
 	}
