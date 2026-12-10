@@ -413,114 +413,6 @@
     }
   }
 
-  // Precompute CRC-32 table for ZIP archive creation.
-  const CRC32_TABLE = new Uint32Array(256);
-  for (let i = 0; i < 256; i++) {
-    let c = i;
-    for (let k = 0; k < 8; k++) {
-      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    }
-    CRC32_TABLE[i] = c >>> 0;
-  }
-
-  function crc32(bytes) {
-    let c = 0xffffffff;
-    for (let i = 0; i < bytes.length; i++) {
-      c = CRC32_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
-    }
-    return (c ^ 0xffffffff) >>> 0;
-  }
-
-  /**
-   * Build a standard uncompressed (store) ZIP archive with UTF-8 filenames.
-   * @param {Array<{ path: string, content: string | Uint8Array }>} entries
-   * @returns {Uint8Array}
-   */
-  function buildZip(entries) {
-    const localParts = [];
-    const centralParts = [];
-    let offset = 0;
-
-    for (const entry of entries) {
-      const nameBytes = textEncoder.encode(entry.path);
-      const dataBytes = entry.content instanceof Uint8Array
-        ? entry.content
-        : textEncoder.encode(String(entry.content));
-      const crc = crc32(dataBytes);
-      const size = dataBytes.length;
-
-      const localHeader = new Uint8Array(30 + nameBytes.length);
-      const lv = new DataView(localHeader.buffer);
-      lv.setUint32(0, 0x04034b50, true);
-      lv.setUint16(4, 20, true);
-      lv.setUint16(6, 0x0800, true);
-      lv.setUint16(8, 0, true);
-      lv.setUint16(10, 0, true);
-      lv.setUint16(12, 0x21, true);
-      lv.setUint32(14, crc, true);
-      lv.setUint32(18, size, true);
-      lv.setUint32(22, size, true);
-      lv.setUint16(26, nameBytes.length, true);
-      lv.setUint16(28, 0, true);
-      localHeader.set(nameBytes, 30);
-
-      localParts.push(localHeader, dataBytes);
-
-      const centralHeader = new Uint8Array(46 + nameBytes.length);
-      const cv = new DataView(centralHeader.buffer);
-      cv.setUint32(0, 0x02014b50, true);
-      cv.setUint16(4, 20, true);
-      cv.setUint16(6, 20, true);
-      cv.setUint16(8, 0x0800, true);
-      cv.setUint16(10, 0, true);
-      cv.setUint16(12, 0, true);
-      cv.setUint16(14, 0x21, true);
-      cv.setUint32(16, crc, true);
-      cv.setUint32(20, size, true);
-      cv.setUint32(24, size, true);
-      cv.setUint16(28, nameBytes.length, true);
-      cv.setUint16(30, 0, true);
-      cv.setUint16(32, 0, true);
-      cv.setUint16(34, 0, true);
-      cv.setUint16(36, 0, true);
-      cv.setUint32(38, 0, true);
-      cv.setUint32(42, offset, true);
-      centralHeader.set(nameBytes, 46);
-
-      centralParts.push(centralHeader);
-      offset += localHeader.length + dataBytes.length;
-    }
-
-    const centralOffset = offset;
-    let centralSize = 0;
-    for (const part of centralParts) centralSize += part.length;
-
-    const eocd = new Uint8Array(22);
-    const ev = new DataView(eocd.buffer);
-    ev.setUint32(0, 0x06054b50, true);
-    ev.setUint16(4, 0, true);
-    ev.setUint16(6, 0, true);
-    ev.setUint16(8, entries.length, true);
-    ev.setUint16(10, entries.length, true);
-    ev.setUint32(12, centralSize, true);
-    ev.setUint32(16, centralOffset, true);
-    ev.setUint16(20, 0, true);
-
-    const totalLength = centralOffset + centralSize + eocd.length;
-    const out = new Uint8Array(totalLength);
-    let pos = 0;
-    for (const p of localParts) {
-      out.set(p, pos);
-      pos += p.length;
-    }
-    for (const p of centralParts) {
-      out.set(p, pos);
-      pos += p.length;
-    }
-    out.set(eocd, pos);
-    return out;
-  }
-
   /**
    * Parse owner and repo from "owner/repo", "host/owner/repo", or a full URL.
    * @param {string|null|undefined} raw
@@ -953,6 +845,83 @@
     } else {
       mountUi();
     }
+  }
+
+  // --- zip ---
+
+  const CRC32_TABLE = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    CRC32_TABLE[i] = c >>> 0;
+  }
+
+  function crc32(bytes) {
+    let c = 0xffffffff;
+    for (let i = 0; i < bytes.length; i++) {
+      c = CRC32_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+    }
+    return (c ^ 0xffffffff) >>> 0;
+  }
+
+  function writeZipCommon(view, pos, item) {
+    const size = item.dataBytes.length;
+    view.setUint16(pos, 0x0800, true);
+    view.setUint16(pos + 6, 0x21, true);
+    view.setUint32(pos + 8, item.crc, true);
+    view.setUint32(pos + 12, size, true);
+    view.setUint32(pos + 16, size, true);
+    view.setUint16(pos + 20, item.nameBytes.length, true);
+  }
+
+  /**
+   * Build a standard uncompressed (store) ZIP archive with UTF-8 filenames.
+   * @param {Array<{ path: string, content: string | Uint8Array }>} entries
+   * @returns {Uint8Array}
+   */
+  function buildZip(entries) {
+    let localTotal = 0;
+    let centralSize = 0;
+    const items = entries.map((entry) => {
+      const nameBytes = textEncoder.encode(entry.path);
+      const dataBytes = entry.content instanceof Uint8Array
+        ? entry.content
+        : textEncoder.encode(String(entry.content));
+      const item = { nameBytes, dataBytes, crc: crc32(dataBytes), offset: localTotal };
+      localTotal += 30 + nameBytes.length + dataBytes.length;
+      centralSize += 46 + nameBytes.length;
+      return item;
+    });
+
+    const out = new Uint8Array(localTotal + centralSize + 22);
+    const view = new DataView(out.buffer);
+    let cdPos = localTotal;
+
+    for (const item of items) {
+      const lh = item.offset;
+      view.setUint32(lh, 0x04034b50, true);
+      view.setUint16(lh + 4, 20, true);
+      writeZipCommon(view, lh + 6, item);
+      out.set(item.nameBytes, lh + 30);
+      out.set(item.dataBytes, lh + 30 + item.nameBytes.length);
+
+      view.setUint32(cdPos, 0x02014b50, true);
+      view.setUint16(cdPos + 4, 20, true);
+      view.setUint16(cdPos + 6, 20, true);
+      writeZipCommon(view, cdPos + 8, item);
+      view.setUint32(cdPos + 42, item.offset, true);
+      out.set(item.nameBytes, cdPos + 46);
+      cdPos += 46 + item.nameBytes.length;
+    }
+
+    view.setUint32(cdPos, 0x06054b50, true);
+    view.setUint16(cdPos + 8, items.length, true);
+    view.setUint16(cdPos + 10, items.length, true);
+    view.setUint32(cdPos + 12, centralSize, true);
+    view.setUint32(cdPos + 16, localTotal, true);
+    return out;
   }
 
   if (typeof module !== 'undefined' && module.exports) {
