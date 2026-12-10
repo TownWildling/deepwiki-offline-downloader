@@ -144,12 +144,19 @@ func TestBuildModeNone(t *testing.T) {
 		t.Errorf("llms.txt must not link code-index.txt when cache is absent:\n%s", llms)
 	}
 
-	// Verify code-index.txt and code/ do not exist.
+	// Verify code-index.txt, code-tree.txt, and code/ do not exist, while cited-files.txt lists repo-relative cited paths.
 	if _, err := os.Stat(filepath.Join(outDir, "code-index.txt")); !os.IsNotExist(err) {
 		t.Errorf("code-index.txt should not exist in ModeNone")
 	}
+	if _, err := os.Stat(filepath.Join(outDir, "code-tree.txt")); !os.IsNotExist(err) {
+		t.Errorf("code-tree.txt should not exist in ModeNone")
+	}
 	if _, err := os.Stat(filepath.Join(outDir, "code")); !os.IsNotExist(err) {
 		t.Errorf("code/ directory should not exist in ModeNone")
+	}
+	citedTxt := mustRead(t, filepath.Join(outDir, "cited-files.txt"))
+	if !strings.Contains(citedTxt, "lib/app.dart\n") || !strings.Contains(citedTxt, "lib/constants.dart\n") {
+		t.Errorf("cited-files.txt in ModeNone unexpected:\n%s", citedTxt)
 	}
 
 	// Verify llms-full.txt has exact DFS TOC order.
@@ -334,6 +341,17 @@ func TestBuildModeFull(t *testing.T) {
 	}, "\n") + "\n"
 	if codeIdx != wantIdx {
 		t.Errorf("code-index.txt =\n%s\nwant:\n%s", codeIdx, wantIdx)
+	}
+
+	// code-tree.txt summarizes the cached tree, and cited-files.txt separates cited paths in full mode.
+	codeTree := mustRead(t, filepath.Join(outDir, "code-tree.txt"))
+	if !strings.Contains(codeTree, "mode: full, 4 files, 2 cited") || !strings.Contains(codeTree, "app.dart [cited]") {
+		t.Errorf("code-tree.txt unexpected:\n%s", codeTree)
+	}
+	citedFull := mustRead(t, filepath.Join(outDir, "cited-files.txt"))
+	wantCitedFull := "code/lib/app.dart\ncode/lib/constants.dart\n"
+	if citedFull != wantCitedFull {
+		t.Errorf("cited-files.txt = %q, want %q", citedFull, wantCitedFull)
 	}
 
 	// Verify uncited file is copied into code/ and no per-directory index files exist.

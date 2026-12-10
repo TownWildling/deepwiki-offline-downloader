@@ -30,6 +30,7 @@ type Summary struct {
 	ArticleCount     int
 	SnippetCount     int
 	CachedFileCount  int
+	CitedFileCount   int
 	MissingCitations []string
 }
 
@@ -103,10 +104,41 @@ func Build(ctx context.Context, opts Options) (*Summary, error) {
 		}
 	}
 
+	var citedList []string
+	if hasCache {
+		for f, ok := range opts.Cache.CitedFiles {
+			if ok {
+				citedList = append(citedList, f)
+			}
+		}
+		sort.Strings(citedList)
+	} else {
+		citedList = citation.CollectCitedFilesFromArticles(tocArticles)
+	}
+	summary.CitedFileCount = len(citedList)
+
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := writeLLMsTxt(outDir, manifest, cacheMode, hasCache); err != nil {
+	if hasCache {
+		copied, err := copyCachedCodeAndIndex(ctx, outDir, opts.Cache, cacheMode, opts.Refresh)
+		if err != nil {
+			return nil, err
+		}
+		summary.CachedFileCount = copied
+	} else if len(citedList) > 0 {
+		var citedBuf strings.Builder
+		citedBuf.Grow(len(citedList) * 48)
+		for _, p := range citedList {
+			citedBuf.WriteString(p)
+			citedBuf.WriteByte('\n')
+		}
+		if err := writeFile(filepath.Join(outDir, "cited-files.txt"), []byte(citedBuf.String())); err != nil {
+			return nil, fmt.Errorf("model: write cited-files.txt: %w", err)
+		}
+	}
+
+	if err := writeLLMsTxt(outDir, manifest, cacheMode, hasCache, summary.CachedFileCount, summary.CitedFileCount); err != nil {
 		return nil, err
 	}
 
@@ -118,14 +150,6 @@ func Build(ctx context.Context, opts Options) (*Summary, error) {
 	summary.SnippetCount = len(snippets)
 	if err := writeSnippets(ctx, outDir, manifest, snippets, opts.Cache, hasCache, missingSet); err != nil {
 		return nil, err
-	}
-
-	if hasCache {
-		copied, err := copyCachedCodeAndIndex(ctx, outDir, opts.Cache, cacheMode, opts.Refresh)
-		if err != nil {
-			return nil, err
-		}
-		summary.CachedFileCount = copied
 	}
 
 	if err := copyAssets(ctx, outDir, opts.Archive.Assets); err != nil {
@@ -164,18 +188,35 @@ func Build(ctx context.Context, opts Options) (*Summary, error) {
 	return summary, nil
 }
 
-func writeLLMsTxt(outDir string, manifest schema.Manifest, cacheMode codecache.Mode, hasCache bool) error {
+func writeLLMsTxt(outDir string, manifest schema.Manifest, cacheMode codecache.Mode, hasCache bool, cachedCount, citedCount int) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# %s\n\n", manifest.Title)
 	fmt.Fprintf(&b, "- Commit: `%s`\n", manifest.CommitHash)
 	fmt.Fprintf(&b, "- GitHub: %s\n", manifest.GitHubURL)
 	fmt.Fprintf(&b, "- DeepWiki: %s\n", manifest.DeepWikiURL)
-	fmt.Fprintf(&b, "- Code cache: %s\n", cacheMode)
+	switch cacheMode {
+	case codecache.ModeFull:
+		fmt.Fprintf(&b, "- Code cache: full (%d files, %d cited)\n", cachedCount, citedCount)
+	case codecache.ModeCited:
+		fmt.Fprintf(&b, "- Code cache: cited (%d files)\n", cachedCount)
+	default:
+		if citedCount > 0 {
+			fmt.Fprintf(&b, "- Code cache: none (%d cited files)\n", citedCount)
+		} else {
+			fmt.Fprintf(&b, "- Code cache: %s\n", cacheMode)
+		}
+	}
 
 	b.WriteString("\n## Index\n\n")
 	b.WriteString("- [Full documentation](llms-full.txt)\n")
 	if hasCache {
+		b.WriteString("- [Code tree](code-tree.txt)\n")
+		if cacheMode == codecache.ModeFull {
+			b.WriteString("- [Cited files](cited-files.txt)\n")
+		}
 		b.WriteString("- [Code index](code-index.txt)\n")
+	} else if citedCount > 0 {
+		b.WriteString("- [Cited files](cited-files.txt)\n")
 	}
 
 	b.WriteString("\n## Articles\n\n")

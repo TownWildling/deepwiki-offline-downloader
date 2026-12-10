@@ -92,8 +92,15 @@ func codeCacheMarkerMatches(outDir, commitHash string, mode codecache.Mode, file
 	if commitHash == "" {
 		return false
 	}
-	if _, err := os.Stat(filepath.Join(outDir, "code-index.txt")); err != nil {
-		return false
+	for _, name := range []string{"code-index.txt", "code-tree.txt"} {
+		if _, err := os.Stat(filepath.Join(outDir, name)); err != nil {
+			return false
+		}
+	}
+	if mode == codecache.ModeFull {
+		if _, err := os.Stat(filepath.Join(outDir, "cited-files.txt")); err != nil {
+			return false
+		}
 	}
 	raw, err := os.ReadFile(filepath.Join(outDir, "code", codeCacheMarkerName))
 	if err != nil {

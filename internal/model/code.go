@@ -95,17 +95,42 @@ func copyCachedCodeAndIndex(ctx context.Context, outDir string, cache *codecache
 
 	var idx strings.Builder
 	idx.Grow(len(jobs) * 64)
+	var citedPaths []string
 	for _, job := range jobs {
 		idx.WriteString("code/")
 		idx.WriteString(job.cleaned)
 		if mode == codecache.ModeFull && cache.CitedFiles[job.cleaned] {
 			idx.WriteString(" [cited]\n")
+			citedPaths = append(citedPaths, job.cleaned)
 		} else {
 			idx.WriteByte('\n')
 		}
 	}
 	if err := writeFile(filepath.Join(outDir, "code-index.txt"), []byte(idx.String())); err != nil {
 		return 0, fmt.Errorf("model: write code-index.txt: %w", err)
+	}
+
+	if mode == codecache.ModeFull {
+		var citedBuf strings.Builder
+		citedBuf.Grow(len(citedPaths) * 48)
+		for _, p := range citedPaths {
+			citedBuf.WriteString("code/")
+			citedBuf.WriteString(p)
+			citedBuf.WriteByte('\n')
+		}
+		if err := writeFile(filepath.Join(outDir, "cited-files.txt"), []byte(citedBuf.String())); err != nil {
+			return 0, fmt.Errorf("model: write cited-files.txt: %w", err)
+		}
+	}
+
+	var cleanedPaths []string
+	cleanedPaths = make([]string, len(jobs))
+	for i, job := range jobs {
+		cleanedPaths[i] = job.cleaned
+	}
+	treeText := renderCodeTree(cleanedPaths, cache.CitedFiles, mode)
+	if err := writeFile(filepath.Join(outDir, "code-tree.txt"), []byte(treeText)); err != nil {
+		return 0, fmt.Errorf("model: write code-tree.txt: %w", err)
 	}
 
 	if cache.CommitHash != "" {
@@ -119,6 +144,150 @@ func copyCachedCodeAndIndex(ctx context.Context, outDir string, cache *codecache
 	}
 
 	return len(jobs), nil
+}
+
+const (
+	codeTreeFullFileLimit = 100
+	codeTreeSummaryDepth  = 3
+)
+
+type treeDirNode struct {
+	name       string
+	files      []string
+	dirs       map[string]*treeDirNode
+	totalFiles int
+	citedFiles int
+}
+
+func newTreeDirNode(name string) *treeDirNode {
+	return &treeDirNode{name: name, dirs: make(map[string]*treeDirNode)}
+}
+
+func renderCodeTree(files []string, cited map[string]bool, mode codecache.Mode) string {
+	root := newTreeDirNode("")
+	for _, f := range files {
+		isCited := mode == codecache.ModeCited || cited[f]
+		parts := strings.Split(f, "/")
+		cur := root
+		cur.totalFiles++
+		if isCited {
+			cur.citedFiles++
+		}
+		for i := 0; i < len(parts)-1; i++ {
+			seg := parts[i]
+			next, ok := cur.dirs[seg]
+			if !ok {
+				next = newTreeDirNode(seg)
+				cur.dirs[seg] = next
+			}
+			cur = next
+			cur.totalFiles++
+			if isCited {
+				cur.citedFiles++
+			}
+		}
+		cur.files = append(cur.files, parts[len(parts)-1])
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "# Code tree (mode: %s, %d files", mode, root.totalFiles)
+	if mode == codecache.ModeFull {
+		fmt.Fprintf(&b, ", %d cited", root.citedFiles)
+	}
+	b.WriteString(")\n\n")
+
+	if root.totalFiles <= codeTreeFullFileLimit {
+		writeFullCodeTree(&b, root, "", "", cited, mode)
+	} else {
+		if len(root.files) > 0 {
+			rootCited := 0
+			for _, name := range root.files {
+				if mode == codecache.ModeCited || cited[name] {
+					rootCited++
+				}
+			}
+			fmt.Fprintf(&b, "./ (%s)\n", formatTreeCounts(len(root.files), rootCited, mode))
+		}
+		writeSummaryCodeTree(&b, root, 0, mode)
+		b.WriteString("\nFor exact file paths, see ")
+		if mode == codecache.ModeFull {
+			b.WriteString("cited-files.txt (cited only) or code-index.txt (all files).\n")
+		} else {
+			b.WriteString("code-index.txt.\n")
+		}
+	}
+	return b.String()
+}
+
+func formatTreeCounts(total, cited int, mode codecache.Mode) string {
+	fileWord := "files"
+	if total == 1 {
+		fileWord = "file"
+	}
+	if mode == codecache.ModeFull && cited > 0 {
+		return fmt.Sprintf("%d %s, %d cited", total, fileWord, cited)
+	}
+	return fmt.Sprintf("%d %s", total, fileWord)
+}
+
+func sortedDirNames(dirs map[string]*treeDirNode) []string {
+	names := make([]string, 0, len(dirs))
+	for k := range dirs {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func writeFullCodeTree(b *strings.Builder, node *treeDirNode, prefix, relDir string, cited map[string]bool, mode codecache.Mode) {
+	for _, name := range sortedDirNames(node.dirs) {
+		child := node.dirs[name]
+		label := name
+		childRel := name
+		if relDir != "" {
+			childRel = relDir + "/" + name
+		}
+		for len(child.files) == 0 && len(child.dirs) == 1 {
+			for subName, subNode := range child.dirs {
+				label += "/" + subName
+				childRel += "/" + subName
+				child = subNode
+			}
+		}
+		fmt.Fprintf(b, "%s%s/\n", prefix, label)
+		writeFullCodeTree(b, child, prefix+"  ", childRel, cited, mode)
+	}
+	sort.Strings(node.files)
+	for _, f := range node.files {
+		fullRel := f
+		if relDir != "" {
+			fullRel = relDir + "/" + f
+		}
+		b.WriteString(prefix)
+		b.WriteString(f)
+		if mode == codecache.ModeFull && cited[fullRel] {
+			b.WriteString(" [cited]")
+		}
+		b.WriteByte('\n')
+	}
+}
+
+func writeSummaryCodeTree(b *strings.Builder, node *treeDirNode, depth int, mode codecache.Mode) {
+	indent := strings.Repeat("  ", depth)
+	for _, name := range sortedDirNames(node.dirs) {
+		child := node.dirs[name]
+		label := name
+		for len(child.files) == 0 && len(child.dirs) == 1 {
+			for subName, subNode := range child.dirs {
+				label += "/" + subName
+				child = subNode
+			}
+		}
+		fmt.Fprintf(b, "%s%s/ (%s)\n", indent, label, formatTreeCounts(child.totalFiles, child.citedFiles, mode))
+		if depth+1 < codeTreeSummaryDepth && len(child.dirs) > 0 && child.totalFiles > 5 {
+			writeSummaryCodeTree(b, child, depth+1, mode)
+		}
+	}
 }
 
 func copyFileBuffered(src, dst string, buf []byte) error {
