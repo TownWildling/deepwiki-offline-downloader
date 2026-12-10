@@ -47,7 +47,7 @@ func loadFromDir(ctx context.Context, root string) (*Archive, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		cleaned, err := cleanArchiveRelPath(rel)
+		cleaned, err := CleanRel(rel)
 		if err != nil {
 			return nil, err
 		}
@@ -145,7 +145,7 @@ func loadFromZip(ctx context.Context, zipPath string) (*Archive, error) {
 			}
 			name = strings.TrimPrefix(name, prefix)
 		}
-		cleaned, err := cleanArchiveRelPath(name)
+		cleaned, err := CleanRel(name)
 		if err != nil {
 			continue
 		}
@@ -177,7 +177,7 @@ func loadFromZip(ctx context.Context, zipPath string) (*Archive, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		cleaned, err := cleanArchiveRelPath(rel)
+		cleaned, err := CleanRel(rel)
 		if err != nil {
 			return nil, err
 		}
@@ -322,7 +322,7 @@ func assembleArchive(ctx context.Context, manifestBytes []byte, readFile func(re
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		cleaned, err := cleanArchiveRelPath(asset.Path)
+		cleaned, err := CleanRel(asset.Path)
 		if err != nil {
 			continue
 		}
@@ -335,7 +335,7 @@ func assembleArchive(ctx context.Context, manifestBytes []byte, readFile func(re
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		cleaned, err := cleanArchiveRelPath(diag.File)
+		cleaned, err := CleanRel(diag.File)
 		if err != nil {
 			continue
 		}

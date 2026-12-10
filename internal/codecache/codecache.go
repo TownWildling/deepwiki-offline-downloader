@@ -55,6 +55,11 @@ type Result struct {
 	MissingCited []string
 }
 
+// Enabled reports whether the result represents an active code cache.
+func (r *Result) Enabled() bool {
+	return r != nil && r.Mode != "" && r.Mode != ModeNone
+}
+
 // CacheMetadata is persisted as .deepwiki-cache.json inside each cache directory.
 type CacheMetadata struct {
 	CommitHash string   `json:"commit_hash"`
@@ -107,7 +112,7 @@ func Ensure(ctx context.Context, opts Options) (*Result, error) {
 	if !opts.Refresh {
 		if meta, ok := readMetadata(cacheDir); ok && canReuseCache(meta, opts.Mode, opts.CommitHash, citedFiles, cacheDir) {
 			if opts.Progress != nil {
-				fmt.Fprintf(opts.Progress, "  Reusing cached %s code at %s\n", opts.Mode, shortHash(opts.CommitHash))
+				fmt.Fprintf(opts.Progress, "  Reusing cached %s code at %s\n", opts.Mode, schema.ShortCommit(opts.CommitHash))
 			}
 			if len(meta.AllFiles) > 0 {
 				return buildResultFromFiles(opts.Mode, opts.CommitHash, cacheDir, citedFiles, meta.AllFiles, opts.Warn, opts.Verbose), nil
@@ -221,7 +226,7 @@ func cloneAndCheckout(ctx context.Context, gitBin string, opts Options, cacheDir
 
 	if opts.Mode == ModeFull {
 		if opts.Progress != nil {
-			fmt.Fprintf(opts.Progress, "  Fetching commit %s from %s (shallow full mode)...\n", shortHash(opts.CommitHash), opts.GitHubURL)
+			fmt.Fprintf(opts.Progress, "  Fetching commit %s from %s (shallow full mode)...\n", schema.ShortCommit(opts.CommitHash), opts.GitHubURL)
 		}
 		err := shallowFetchFullCommit(ctx, gitBin, opts.GitHubURL, opts.CommitHash, cacheDir, gitOut)
 		if err == nil {
@@ -273,7 +278,7 @@ func cloneAndCheckout(ctx context.Context, gitBin string, opts Options, cacheDir
 	}
 
 	if opts.Progress != nil {
-		fmt.Fprintf(opts.Progress, "  Checking out commit %s...\n", shortHash(opts.CommitHash))
+		fmt.Fprintf(opts.Progress, "  Checking out commit %s...\n", schema.ShortCommit(opts.CommitHash))
 	}
 	if err := checkoutCommit(ctx, gitBin, cacheDir, opts.CommitHash, opts.Mode == ModeCited, gitOut); err != nil {
 		return err
@@ -307,12 +312,7 @@ func shallowFetchFullCommit(ctx context.Context, gitBin, repoURL, commitHash, ca
 	return runGit(ctx, gitBin, cacheDir, gitOut, checkoutArgs...)
 }
 
-func verifyCommit(ctx context.Context, gitBin, cacheDir, commitHash string, blobless bool, gitOut io.Writer) error {
-	if err := runGit(ctx, gitBin, cacheDir, nil, "rev-parse", "--verify", commitHash+"^{commit}"); err == nil {
-		return nil
-	} else if ctx.Err() != nil {
-		return ctx.Err()
-	}
+func fetchCommit(ctx context.Context, gitBin, cacheDir, commitHash string, blobless bool, gitOut io.Writer) error {
 	fetchArgs := []string{"fetch"}
 	if gitOut != nil {
 		fetchArgs = append(fetchArgs, "--progress")
@@ -321,7 +321,16 @@ func verifyCommit(ctx context.Context, gitBin, cacheDir, commitHash string, blob
 		fetchArgs = append(fetchArgs, "--filter=blob:none")
 	}
 	fetchArgs = append(fetchArgs, "origin", commitHash)
-	if err := runGit(ctx, gitBin, cacheDir, gitOut, fetchArgs...); err != nil {
+	return runGit(ctx, gitBin, cacheDir, gitOut, fetchArgs...)
+}
+
+func verifyCommit(ctx context.Context, gitBin, cacheDir, commitHash string, blobless bool, gitOut io.Writer) error {
+	if err := runGit(ctx, gitBin, cacheDir, nil, "rev-parse", "--verify", commitHash+"^{commit}"); err == nil {
+		return nil
+	} else if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err := fetchCommit(ctx, gitBin, cacheDir, commitHash, blobless, gitOut); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -342,15 +351,7 @@ func checkoutCommit(ctx context.Context, gitBin, cacheDir, commitHash string, bl
 		return ctx.Err()
 	}
 	// Fallback: fetch the specific commit if it was not included in the initial clone refs.
-	fetchArgs := []string{"fetch"}
-	if gitOut != nil {
-		fetchArgs = append(fetchArgs, "--progress")
-	}
-	if blobless {
-		fetchArgs = append(fetchArgs, "--filter=blob:none")
-	}
-	fetchArgs = append(fetchArgs, "origin", commitHash)
-	if err := runGit(ctx, gitBin, cacheDir, gitOut, fetchArgs...); err != nil {
+	if err := fetchCommit(ctx, gitBin, cacheDir, commitHash, blobless, gitOut); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -419,7 +420,7 @@ func runGit(ctx context.Context, gitBin, dir string, gitOut io.Writer, args ...s
 	return nil
 }
 
-func shortHash(h string) string {
+func schema.ShortCommit(h string) string {
 	if len(h) > 10 {
 		return h[:10]
 	}
@@ -471,103 +472,33 @@ func buildResultFromFiles(mode Mode, commitHash, cacheDir string, citedFiles, al
 }
 
 func collectWorktreeFiles(cacheDir string) ([]string, error) {
-	type dirTask struct {
-		abs string
-		rel string
-	}
-
-	workers := runtime.GOMAXPROCS(0)
-	if workers < 1 {
-		workers = 1
-	}
-
-	var (
-		mu       sync.Mutex
-		cond     = sync.NewCond(&mu)
-		queue    = []dirTask{{abs: cacheDir, rel: ""}}
-		active   int
-		firstErr error
-		files    []string
-	)
-
-	var wg sync.WaitGroup
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			var localFiles []string
-			var subDirs []dirTask
-			for {
-				mu.Lock()
-				for len(queue) == 0 && active > 0 && firstErr == nil {
-					cond.Wait()
-				}
-				if firstErr != nil || (len(queue) == 0 && active == 0) {
-					mu.Unlock()
-					break
-				}
-				task := queue[len(queue)-1]
-				queue = queue[:len(queue)-1]
-				active++
-				mu.Unlock()
-
-				entries, err := os.ReadDir(task.abs)
-				if err != nil {
-					mu.Lock()
-					if firstErr == nil {
-						firstErr = fmt.Errorf("walk cache dir: %w", err)
-					}
-					active--
-					cond.Broadcast()
-					mu.Unlock()
-					break
-				}
-
-				subDirs = subDirs[:0]
-				for _, d := range entries {
-					name := d.Name()
-					if d.IsDir() {
-						if name == ".git" {
-							continue
-						}
-						nextRel := name
-						if task.rel != "" {
-							nextRel = task.rel + "/" + name
-						}
-						subDirs = append(subDirs, dirTask{
-							abs: filepath.Join(task.abs, name),
-							rel: nextRel,
-						})
-						continue
-					}
-					if task.rel == "" && name == metadataFilename {
-						continue
-					}
-					if task.rel == "" {
-						localFiles = append(localFiles, name)
-					} else {
-						localFiles = append(localFiles, task.rel+"/"+name)
-					}
-				}
-
-				mu.Lock()
-				if len(subDirs) > 0 {
-					queue = append(queue, subDirs...)
-				}
-				active--
-				cond.Broadcast()
-				mu.Unlock()
+	var files []string
+	err := filepath.WalkDir(cacheDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return fmt.Errorf("walk cache dir: %w", err)
+		}
+		if p == cacheDir {
+			return nil
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" {
+				return filepath.SkipDir
 			}
-			if len(localFiles) > 0 {
-				mu.Lock()
-				files = append(files, localFiles...)
-				mu.Unlock()
-			}
-		}()
-	}
-	wg.Wait()
-	if firstErr != nil {
-		return nil, firstErr
+			return nil
+		}
+		rel, err := filepath.Rel(cacheDir, p)
+		if err != nil {
+			return fmt.Errorf("walk cache dir: %w", err)
+		}
+		slashed := filepath.ToSlash(rel)
+		if slashed == metadataFilename {
+			return nil
+		}
+		files = append(files, slashed)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	sort.Strings(files)
 	return files, nil

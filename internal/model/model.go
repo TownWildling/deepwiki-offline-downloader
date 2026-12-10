@@ -927,7 +927,7 @@ func copyCachedCodeAndIndex(ctx context.Context, outDir string, cache *codecache
 	jobs := make([]copyJob, 0, len(files))
 	dirs := make(map[string]struct{})
 	for _, rel := range files {
-		cleaned, err := cleanRelPath(rel)
+		cleaned, err := schema.CleanRel(rel)
 		if err != nil {
 			return 0, fmt.Errorf("model: invalid cached file path %q: %w", rel, err)
 		}
@@ -1060,7 +1060,7 @@ func copyAssets(ctx context.Context, outDir string, assets map[string][]byte) er
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		cleaned, err := cleanRelPath(rel)
+		cleaned, err := schema.CleanRel(rel)
 		if err != nil {
 			return fmt.Errorf("model: invalid asset path %q: %w", rel, err)
 		}
@@ -1107,21 +1107,6 @@ func writeFileAtomic(dst string, data []byte) error {
 		return err
 	}
 	return os.WriteFile(dst, data, 0o644)
-}
-
-func cleanRelPath(raw string) (string, error) {
-	s := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
-	if s == "" {
-		return "", errors.New("empty path")
-	}
-	if strings.HasPrefix(s, "/") {
-		return "", errors.New("path must be relative")
-	}
-	cleaned := path.Clean(s)
-	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
-		return "", errors.New("path escapes root")
-	}
-	return cleaned, nil
 }
 
 func langFromPath(p string) string {

@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"os/signal"
-	"path"
 	"path/filepath"
 	"runtime"
 	"runtime/pprof"
@@ -358,7 +357,7 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 		}()
 	}
 
-	cleanBase := cleanBasePath(basePath)
+	cleanBase := schema.NormalizeBasePath(basePath)
 	archiveErr := func(idx int, err error) error {
 		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 			if ctx.Err() != nil {
@@ -466,7 +465,7 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 				Repo:         archive.Manifest.Repo,
 				Title:        archive.Manifest.Title,
 				CommitHash:   archive.Manifest.CommitHash,
-				ShortCommit:  shortCommit(archive.Manifest.CommitHash),
+				ShortCommit:  schema.ShortCommit(archive.Manifest.CommitHash),
 				GitHubURL:    archive.Manifest.GitHubURL,
 				DeepWikiURL:  archive.Manifest.DeepWikiURL,
 				ArticleCount: summary.ArticleCount,
@@ -479,7 +478,7 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 			}
 		}
 
-		fmt.Fprintf(stdout, "Built %s (%s) -> %s\n", archive.Manifest.Title, shortCommit(archive.Manifest.CommitHash), targetDir)
+		fmt.Fprintf(stdout, "Built %s (%s) -> %s\n", archive.Manifest.Title, schema.ShortCommit(archive.Manifest.CommitHash), targetDir)
 		fmt.Fprintf(stdout, "  Articles: %d | Snippets: %d | Code cache: %s (%d files)\n",
 			summary.ArticleCount, summary.SnippetCount, cacheRes.Mode, summary.CachedFileCount)
 		if verbose {
@@ -489,10 +488,10 @@ func runBuild(ctx context.Context, rawArgs []string, stdout, stderr io.Writer) e
 		if len(summary.MissingCitations) > 0 {
 			if verbose {
 				fmt.Fprintf(stderr, "warning: %d cited file(s) not found at commit %s\n",
-					len(summary.MissingCitations), shortCommit(archive.Manifest.CommitHash))
+					len(summary.MissingCitations), schema.ShortCommit(archive.Manifest.CommitHash))
 			} else {
 				fmt.Fprintf(stderr, "warning: %d cited file(s) not found at commit %s (run with --verbose to list them)\n",
-					len(summary.MissingCitations), shortCommit(archive.Manifest.CommitHash))
+					len(summary.MissingCitations), schema.ShortCommit(archive.Manifest.CommitHash))
 			}
 		}
 	}
@@ -720,7 +719,7 @@ func hasLibraryCatalog(outDir string) bool {
 	return false
 }
 
-func shortCommit(h string) string {
+func schema.ShortCommit(h string) string {
 	if len(h) > 10 {
 		return h[:10]
 	}

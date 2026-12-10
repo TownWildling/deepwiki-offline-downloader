@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"deepwiki-site/internal/schema"
 	"deepwiki-site/internal/site"
 )
 
@@ -65,14 +66,8 @@ func NewHandler(dir string) http.Handler {
 
 func serveOnDemandHighlight(w http.ResponseWriter, r *http.Request, absRoot, cleanURLPath string, cache *sync.Map) {
 	w.Header().Set("X-DeepWiki-Highlight", "1")
-	rawFile := strings.TrimSpace(r.URL.Query().Get("file"))
-	rawFile = strings.ReplaceAll(rawFile, "\\", "/")
-	if rawFile == "" || strings.HasPrefix(rawFile, "/") {
-		http.Error(w, "invalid file parameter", http.StatusBadRequest)
-		return
-	}
-	cleanedRel := path.Clean(rawFile)
-	if cleanedRel == "." || cleanedRel == ".." || strings.HasPrefix(cleanedRel, "../") {
+	cleanedRel, err := schema.CleanRel(r.URL.Query().Get("file"))
+	if err != nil {
 		http.Error(w, "invalid file parameter", http.StatusBadRequest)
 		return
 	}

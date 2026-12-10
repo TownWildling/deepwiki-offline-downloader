@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"deepwiki-site/internal/schema"
 )
 
 const siteMetaFilename = "site-meta.json"
@@ -53,10 +55,7 @@ var catalogTmpl = template.Must(template.New("catalog").Parse(catalogHTMLTemplat
 // WriteSiteMeta writes site-meta.json inside a built wiki directory.
 func WriteSiteMeta(wikiDir string, meta SiteMeta) error {
 	if meta.ShortCommit == "" && meta.CommitHash != "" {
-		meta.ShortCommit = meta.CommitHash
-		if len(meta.ShortCommit) > 8 {
-			meta.ShortCommit = meta.ShortCommit[:8]
-		}
+		meta.ShortCommit = schema.ShortCommit(meta.CommitHash)
 	}
 	return writeJSONFile(filepath.Join(wikiDir, siteMetaFilename), meta)
 }
@@ -86,7 +85,7 @@ func BuildCatalog(ctx context.Context, opts CatalogOptions) ([]SiteMeta, error) 
 		return nil, fmt.Errorf("site: write catalog assets: %w", err)
 	}
 
-	basePath := normalizeBasePath(opts.BasePath)
+	basePath := schema.NormalizeBasePath(opts.BasePath)
 	entries := make([]catalogEntry, 0, len(metas))
 	for _, m := range metas {
 		rel := strings.Trim(m.RelPath, "/")
@@ -158,10 +157,7 @@ func scanSiteMetas(ctx context.Context, outDir string) ([]SiteMeta, error) {
 				m.RelPath = oe.Name() + "/" + re.Name()
 			}
 			if m.ShortCommit == "" && m.CommitHash != "" {
-				m.ShortCommit = m.CommitHash
-				if len(m.ShortCommit) > 8 {
-					m.ShortCommit = m.ShortCommit[:8]
-				}
+				m.ShortCommit = schema.ShortCommit(m.CommitHash)
 			}
 			metas = append(metas, m)
 		}

@@ -429,8 +429,8 @@ func TestNormalizeBasePath(t *testing.T) {
 		"  /sub/  ":  "/sub",
 	}
 	for in, want := range cases {
-		if got := normalizeBasePath(in); got != want {
-			t.Errorf("normalizeBasePath(%q) = %q, want %q", in, got, want)
+		if got := schema.NormalizeBasePath(in); got != want {
+			t.Errorf("schema.NormalizeBasePath(%q) = %q, want %q", in, got, want)
 		}
 	}
 }

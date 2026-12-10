@@ -10,7 +10,6 @@ import (
 	"html/template"
 	"net/url"
 	"os"
-	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -120,7 +119,7 @@ func Build(ctx context.Context, opts Options) error {
 		return errors.New("site: out_dir is required")
 	}
 
-	basePath := normalizeBasePath(opts.BasePath)
+	basePath := schema.NormalizeBasePath(opts.BasePath)
 	manifest := opts.Archive.Manifest
 	flatTOC := schema.FlattenTOC(manifest.TOC)
 	if len(flatTOC) == 0 {
@@ -184,10 +183,7 @@ func Build(ctx context.Context, opts Options) error {
 
 	firstURL := basePath + "/wiki/" + flatTOC[0].Slug + "/"
 	codeURL := basePath + "/code/"
-	shortCommit := manifest.CommitHash
-	if len(shortCommit) > 8 {
-		shortCommit = shortCommit[:8]
-	}
+	shortCommit := schema.ShortCommit(manifest.CommitHash)
 
 	if err := ctx.Err(); err != nil {
 		return err
@@ -416,31 +412,14 @@ func Build(ctx context.Context, opts Options) error {
 	return nil
 }
 
-func normalizeBasePath(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" || s == "/" {
-		return ""
-	}
-	s = strings.ReplaceAll(s, "\\", "/")
-	if !strings.HasPrefix(s, "/") {
-		s = "/" + s
-	}
-	s = path.Clean(s)
-	if s == "/" || s == "." {
-		return ""
-	}
-	return strings.TrimRight(s, "/")
-}
-
 func writeArchiveAssets(ctx context.Context, outDir string, assets map[string][]byte) error {
 	for rawPath, data := range assets {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		cleaned := path.Clean(strings.ReplaceAll(strings.TrimSpace(rawPath), "\\", "/"))
-		cleaned = strings.TrimPrefix(cleaned, "/")
-		if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
-			continue
+		cleaned, err := schema.CleanRel(rawPath)
+		if err != nil {
+			return fmt.Errorf("invalid asset path %q: %w", rawPath, err)
 		}
 		var dest string
 		if strings.HasPrefix(cleaned, "assets/") {

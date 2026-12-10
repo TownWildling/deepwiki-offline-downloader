@@ -225,7 +225,7 @@ func (m *Manifest) Validate() error {
 		if strings.TrimSpace(node.File) == "" {
 			return fmt.Errorf("toc node %q missing required field \"file\"", node.ID)
 		}
-		if _, err := cleanArchiveRelPath(node.File); err != nil {
+		if _, err := CleanRel(node.File); err != nil {
 			return fmt.Errorf("toc node %q has invalid file path %q: %w", node.ID, node.File, err)
 		}
 		if seenSlugs[node.Slug] {
@@ -236,7 +236,8 @@ func (m *Manifest) Validate() error {
 	return nil
 }
 
-func cleanArchiveRelPath(raw string) (string, error) {
+// CleanRel normalizes a slash-separated relative path and rejects empty, absolute, or escaping paths.
+func CleanRel(raw string) (string, error) {
 	s := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
 	if s == "" {
 		return "", errors.New("empty path")
@@ -246,7 +247,32 @@ func cleanArchiveRelPath(raw string) (string, error) {
 	}
 	cleaned := path.Clean(s)
 	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
-		return "", errors.New("path escapes archive root")
+		return "", errors.New("path escapes root")
 	}
 	return cleaned, nil
+}
+
+// ShortCommit returns an 8-character prefix of a commit hash for display.
+func ShortCommit(h string) string {
+	if len(h) > 8 {
+		return h[:8]
+	}
+	return h
+}
+
+// NormalizeBasePath cleans an optional URL base path prefix ("" for root, "/docs" for subpath).
+func NormalizeBasePath(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "/" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "\\", "/")
+	if !strings.HasPrefix(s, "/") {
+		s = "/" + s
+	}
+	s = path.Clean(s)
+	if s == "/" || s == "." {
+		return ""
+	}
+	return strings.TrimRight(s, "/")
 }
