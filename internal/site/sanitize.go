@@ -1,20 +1,28 @@
 package site
 
 import (
-	"crypto/rand"
-	"encoding/hex"
-	"fmt"
-	"io"
 	"regexp"
-	"strconv"
-	"strings"
 
 	"github.com/microcosm-cc/bluemonday"
 )
 
 var (
 	openAttrPattern      = regexp.MustCompile(`(?i)^(?:|open)$`)
-	articleLinkClassRe   = regexp.MustCompile(`^dw-article-link$`)
+	hiddenAttrPattern    = regexp.MustCompile(`(?i)^(?:|hidden)$`)
+	checkboxTypePattern  = regexp.MustCompile(`^checkbox$`)
+	disabledAttrPattern  = regexp.MustCompile(`(?i)^(?:|disabled)$`)
+	checkedAttrPattern   = regexp.MustCompile(`(?i)^(?:|checked)$`)
+	buttonTypePattern    = regexp.MustCompile(`^button$`)
+	emptyAttrPattern     = regexp.MustCompile(`^$`)
+	digitsAttrPattern    = regexp.MustCompile(`^[0-9]+$`)
+	diagramIDPattern     = regexp.MustCompile(`^diagram-[0-9]+$`)
+	diagramActionPattern = regexp.MustCompile(`^(?:zoom-in|zoom-out|reset)$`)
+	articleLinkClassRe   = regexp.MustCompile(`^(?:dw-article-link|dw-cite)$`)
+	divClassRe           = regexp.MustCompile(`^(?:dw-codeblock|dw-codeblock-header|dw-diagram|dw-diagram-toolbar|dw-diagram-controls|dw-diagram-viewport|dw-diagram-canvas)$`)
+	spanClassRe          = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
+	preClassRe           = regexp.MustCompile(`^(?:chroma|dw-mermaid-src)$`)
+	preTabIndexRe        = regexp.MustCompile(`^0$`)
+	buttonClassRe        = regexp.MustCompile(`^(?:dw-copy-btn|dw-diagram-btn)$`)
 	articleRawHTMLPolicy = newArticleRawHTMLPolicy()
 )
 
@@ -31,51 +39,29 @@ func newArticleRawHTMLPolicy() *bluemonday.Policy {
 		"s", "small", "span", "strong", "sub", "summary", "sup",
 		"table", "tbody", "td", "tfoot", "th", "thead", "tr", "u", "ul",
 	)
-	p.AllowAttrs("href", "title").OnElements("a")
+	p.AllowAttrs("href", "title", "data-path").OnElements("a")
 	p.AllowAttrs("class").Matching(articleLinkClassRe).OnElements("a")
+	p.AllowAttrs("data-start", "data-end").Matching(digitsAttrPattern).OnElements("a")
 	p.AllowAttrs("id").OnElements("h1", "h2", "h3", "h4", "h5", "h6")
 	p.AllowAttrs("title").OnElements("abbr")
 	p.AllowAttrs("open").Matching(openAttrPattern).OnElements("details")
+	p.AllowAttrs("class").Matching(divClassRe).OnElements("div")
+	p.AllowAttrs("data-diagram-id").Matching(diagramIDPattern).OnElements("div")
+	p.AllowAttrs("class").Matching(spanClassRe).OnElements("span")
+	p.AllowAttrs("class").Matching(preClassRe).OnElements("pre")
+	p.AllowAttrs("tabindex").Matching(preTabIndexRe).OnElements("pre")
+	p.AllowAttrs("hidden").Matching(hiddenAttrPattern).OnElements("pre")
+	p.AllowAttrs("type").Matching(buttonTypePattern).OnElements("button")
+	p.AllowAttrs("class").Matching(buttonClassRe).OnElements("button")
+	p.AllowAttrs("data-copy-code").Matching(emptyAttrPattern).OnElements("button")
+	p.AllowAttrs("data-action").Matching(diagramActionPattern).OnElements("button")
+	p.AllowAttrs("title", "aria-label").OnElements("button")
+	p.AllowAttrs("type").Matching(checkboxTypePattern).OnElements("input")
+	p.AllowAttrs("disabled").Matching(disabledAttrPattern).OnElements("input")
+	p.AllowAttrs("checked").Matching(checkedAttrPattern).OnElements("input")
 	p.AllowAttrs("src", "alt", "title", "width", "height").OnElements("img")
 	p.AllowAttrs("start").OnElements("ol")
 	p.AllowAttrs("colspan", "rowspan", "align").OnElements("td", "th")
 	p.AllowStyles("text-align").MatchingEnum("left", "center", "right").OnElements("td", "th")
 	return p
-}
-
-// trustedSlots holds trusted HTML fragments (Chroma code blocks, Mermaid
-// containers, and citation links) behind unforgeable per-render placeholders so
-// bluemonday can sanitize the full rendered article HTML without stripping them.
-type trustedSlots struct {
-	nonce string
-	items []string
-}
-
-func (s *trustedSlots) reset() error {
-	var raw [12]byte
-	if _, err := io.ReadFull(rand.Reader, raw[:]); err != nil {
-		s.nonce = ""
-		s.items = s.items[:0]
-		return fmt.Errorf("generate sanitizer nonce: %w", err)
-	}
-	s.nonce = "DWTRUSTED" + hex.EncodeToString(raw[:])
-	s.items = s.items[:0]
-	return nil
-}
-
-func (s *trustedSlots) add(fragment string) string {
-	idx := len(s.items)
-	s.items = append(s.items, fragment)
-	return s.nonce + "I" + strconv.Itoa(idx) + "E"
-}
-
-func (s *trustedSlots) restore(sanitized string) string {
-	if len(s.items) == 0 {
-		return sanitized
-	}
-	pairs := make([]string, 0, len(s.items)*2)
-	for i, frag := range s.items {
-		pairs = append(pairs, s.nonce+"I"+strconv.Itoa(i)+"E", frag)
-	}
-	return strings.NewReplacer(pairs...).Replace(sanitized)
 }

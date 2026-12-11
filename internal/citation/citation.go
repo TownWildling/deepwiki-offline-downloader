@@ -1,12 +1,11 @@
 package citation
 
 import (
+	"html"
 	"path"
 	"sort"
 	"strconv"
 	"strings"
-
-	"deepwiki-site/internal/schema"
 )
 
 // Kind distinguishes line-range citations from file-level citations.
@@ -1245,8 +1244,24 @@ func isExcludedHref(href string) bool {
 		strings.HasPrefix(trimmed, "../") {
 		return true
 	}
-	_, hasScheme := schema.URLScheme(trimmed)
-	return hasScheme
+	return hasURLScheme(trimmed)
+}
+
+func hasURLScheme(raw string) bool {
+	decoded := html.UnescapeString(raw)
+	for i := 0; i < len(decoded); i++ {
+		c := decoded[i]
+		if c <= 0x20 || c == 0x7f {
+			continue
+		}
+		switch c {
+		case ':':
+			return true
+		case '/', '?', '#':
+			return false
+		}
+	}
+	return false
 }
 
 func normalizeRepoPath(raw string) (string, bool) {

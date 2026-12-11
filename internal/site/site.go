@@ -423,14 +423,14 @@ func writeArchiveAssets(ctx context.Context, outDir string, assets map[string][]
 type articleMarkdownEngine struct {
 	md      goldmark.Markdown
 	fcr     *fencedCodeRenderer
-	trusted trustedSlots
 	htmlBuf bytes.Buffer
 }
 
 var markdownEnginePool = sync.Pool{
 	New: func() any {
-		eng := &articleMarkdownEngine{}
-		eng.fcr = &fencedCodeRenderer{trusted: &eng.trusted}
+		eng := &articleMarkdownEngine{
+			fcr: &fencedCodeRenderer{},
+		}
 		eng.md = goldmark.New(
 			goldmark.WithExtensions(
 				extension.GFM,
@@ -519,9 +519,6 @@ func renderArticleMarkdown(md string, spans []citation.Span, basePath string, id
 	eng := markdownEnginePool.Get().(*articleMarkdownEngine)
 	defer markdownEnginePool.Put(eng)
 	eng.fcr.diagramCount = 0
-	if err := eng.trusted.reset(); err != nil {
-		return "", nil, "", err
-	}
 
 	src := []byte(rewritten)
 	doc := eng.md.Parser().Parse(text.NewReader(src))
@@ -583,16 +580,10 @@ func renderArticleMarkdown(md string, spans []citation.Span, basePath string, id
 			} else if strings.HasPrefix(dest, basePath+"/wiki/") {
 				v.SetAttributeString("class", []byte("dw-article-link"))
 			}
-			if !schema.IsSafeArticleURL(string(v.Destination)) {
-				v.Destination = nil
-			}
 		case *ast.Image:
 			dest := string(v.Destination)
 			if strings.HasPrefix(dest, "../assets/") {
 				v.Destination = []byte(basePath + "/assets/" + strings.TrimPrefix(dest, "../assets/"))
-			}
-			if !schema.IsSafeArticleURL(string(v.Destination)) {
-				v.Destination = nil
 			}
 		case *ast.FencedCodeBlock:
 			// Skip mermaid diagram source from search plain text.
@@ -621,15 +612,12 @@ func renderArticleMarkdown(md string, spans []citation.Span, basePath string, id
 		return "", nil, "", err
 	}
 
-	// Sanitize full rendered HTML with bluemonday before rewriting asset paths
-	// and restoring trusted Chroma/Mermaid/citation fragments.
 	htmlStr := articleRawHTMLPolicy.Sanitize(eng.htmlBuf.String())
 	if strings.Contains(htmlStr, "../assets/") {
 		assetPrefix := basePath + "/assets/"
 		htmlStr = strings.ReplaceAll(htmlStr, `src="../assets/`, `src="`+assetPrefix)
 		htmlStr = strings.ReplaceAll(htmlStr, `href="../assets/`, `href="`+assetPrefix)
 	}
-	htmlStr = eng.trusted.restore(htmlStr)
 
 	return htmlStr, headings, collapseWhitespace(plainBuf.String()), nil
 }

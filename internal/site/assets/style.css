@@ -695,6 +695,10 @@ pre,
   display: block;
 }
 
+.dw-mermaid-src {
+  display: none;
+}
+
 .dw-diagram-error {
   color: var(--fg-muted);
   font-size: 13px;

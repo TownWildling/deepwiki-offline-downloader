@@ -9,7 +9,6 @@ import (
 	"deepwiki-site/internal/highlight"
 
 	"github.com/yuin/goldmark/ast"
-	extast "github.com/yuin/goldmark/extension/ast"
 	"github.com/yuin/goldmark/renderer"
 	"github.com/yuin/goldmark/util"
 )
@@ -32,38 +31,16 @@ func (n *citationNode) Dump(source []byte, level int) {
 // other fenced code blocks with Chroma syntax highlighting, and citationNode inlines.
 type fencedCodeRenderer struct {
 	diagramCount int
-	trusted      *trustedSlots
 }
 
 func (r *fencedCodeRenderer) RegisterFuncs(reg renderer.NodeRendererFuncRegisterer) {
 	reg.Register(ast.KindFencedCodeBlock, r.renderFencedCodeBlock)
 	reg.Register(kindCitation, r.renderCitation)
-	reg.Register(extast.KindTaskCheckBox, r.renderTaskCheckBox)
-}
-
-func (r *fencedCodeRenderer) renderTaskCheckBox(w util.BufWriter, _ []byte, node ast.Node, entering bool) (ast.WalkStatus, error) {
-	if !entering {
-		return ast.WalkContinue, nil
-	}
-	if node.(*extast.TaskCheckBox).IsChecked {
-		r.writeTrusted(w, `<input checked="" disabled="" type="checkbox"> `)
-	} else {
-		r.writeTrusted(w, `<input disabled="" type="checkbox"> `)
-	}
-	return ast.WalkContinue, nil
-}
-
-func (r *fencedCodeRenderer) writeTrusted(w util.BufWriter, fragment string) {
-	if r.trusted != nil {
-		_, _ = w.WriteString(r.trusted.add(fragment))
-		return
-	}
-	_, _ = w.WriteString(fragment)
 }
 
 func (r *fencedCodeRenderer) renderCitation(w util.BufWriter, _ []byte, node ast.Node, entering bool) (ast.WalkStatus, error) {
 	if entering {
-		r.writeTrusted(w, node.(*citationNode).html)
+		_, _ = w.WriteString(node.(*citationNode).html)
 	}
 	return ast.WalkSkipChildren, nil
 }
@@ -84,8 +61,8 @@ func (r *fencedCodeRenderer) renderFencedCodeBlock(w util.BufWriter, source []by
 
 	if strings.EqualFold(lang, "mermaid") {
 		r.diagramCount++
-		safeSrc := escapeScriptContent(strings.TrimSpace(code))
-		frag := fmt.Sprintf(`<div class="dw-diagram" data-diagram-id="diagram-%d">`+
+		safeSrc := html.EscapeString(strings.TrimSpace(code))
+		_, _ = fmt.Fprintf(w, `<div class="dw-diagram" data-diagram-id="diagram-%d">`+
 			`<div class="dw-diagram-toolbar">`+
 			`<span class="dw-diagram-label">Diagram</span>`+
 			`<div class="dw-diagram-controls">`+
@@ -95,10 +72,9 @@ func (r *fencedCodeRenderer) renderFencedCodeBlock(w util.BufWriter, source []by
 			`</div>`+
 			`</div>`+
 			`<div class="dw-diagram-viewport"><div class="dw-diagram-canvas"></div></div>`+
-			`<script type="text/plain" class="dw-mermaid-src">%s</script>`+
+			`<pre class="dw-mermaid-src" hidden>%s</pre>`+
 			`</div>`+"\n",
 			r.diagramCount, safeSrc)
-		r.writeTrusted(w, frag)
 		return ast.WalkSkipChildren, nil
 	}
 
@@ -107,34 +83,13 @@ func (r *fencedCodeRenderer) renderFencedCodeBlock(w util.BufWriter, source []by
 	if label == "" && langName != "" && langName != "fallback" {
 		label = langName
 	}
-	var out strings.Builder
-	out.WriteString(`<div class="dw-codeblock">`)
+	_, _ = w.WriteString(`<div class="dw-codeblock">`)
 	if label != "" {
-		fmt.Fprintf(&out, `<div class="dw-codeblock-header"><span class="dw-codeblock-lang">%s</span><button type="button" class="dw-copy-btn" data-copy-code>Copy</button></div>`, html.EscapeString(label))
+		_, _ = fmt.Fprintf(w, `<div class="dw-codeblock-header"><span class="dw-codeblock-lang">%s</span><button type="button" class="dw-copy-btn" data-copy-code>Copy</button></div>`, html.EscapeString(label))
 	} else {
-		out.WriteString(`<div class="dw-codeblock-header"><span class="dw-codeblock-lang">code</span><button type="button" class="dw-copy-btn" data-copy-code>Copy</button></div>`)
+		_, _ = w.WriteString(`<div class="dw-codeblock-header"><span class="dw-codeblock-lang">code</span><button type="button" class="dw-copy-btn" data-copy-code>Copy</button></div>`)
 	}
-	out.WriteString(highlighted)
-	out.WriteString("</div>\n")
-	r.writeTrusted(w, out.String())
+	_, _ = w.WriteString(highlighted)
+	_, _ = w.WriteString("</div>\n")
 	return ast.WalkSkipChildren, nil
-}
-
-func escapeScriptContent(s string) string {
-	// Prevent accidental closing of the <script> tag.
-	var out strings.Builder
-	out.Grow(len(s))
-	lower := strings.ToLower(s)
-	i := 0
-	for i < len(s) {
-		idx := strings.Index(lower[i:], "</script")
-		if idx == -1 {
-			out.WriteString(s[i:])
-			break
-		}
-		out.WriteString(s[i : i+idx])
-		out.WriteString("<\\/" + s[i+idx+2:i+idx+8])
-		i += idx + 8
-	}
-	return out.String()
 }

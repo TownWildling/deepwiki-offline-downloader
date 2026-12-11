@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
 	"io"
 	"os"
 	"path"
@@ -300,55 +299,4 @@ func NormalizeBasePath(raw string) string {
 		return ""
 	}
 	return strings.TrimRight(s, "/")
-}
-
-// URLScheme extracts the lowercased URI scheme from raw after HTML-unescaping
-// and ignoring ASCII control characters, or returns ("", false) when raw has no
-// scheme before '/', '?', or '#'.
-func URLScheme(raw string) (string, bool) {
-	return urlSchemeDecoded(trimControlAndSpace(html.UnescapeString(raw)))
-}
-
-// IsSafeArticleURL reports whether raw is a relative URL or uses http, https, or mailto.
-func IsSafeArticleURL(raw string) bool {
-	decoded := trimControlAndSpace(html.UnescapeString(raw))
-	if decoded == "" {
-		return false
-	}
-	scheme, hasScheme := urlSchemeDecoded(decoded)
-	if !hasScheme {
-		return true
-	}
-	return scheme == "http" || scheme == "https" || scheme == "mailto"
-}
-
-func urlSchemeDecoded(decoded string) (string, bool) {
-	var scheme strings.Builder
-	for i := 0; i < len(decoded); i++ {
-		c := decoded[i]
-		if c <= 0x1f || c == 0x7f {
-			continue
-		}
-		switch c {
-		case ':':
-			return strings.ToLower(scheme.String()), true
-		case '/', '?', '#':
-			return "", false
-		default:
-			scheme.WriteByte(c)
-		}
-	}
-	return "", false
-}
-
-func trimControlAndSpace(s string) string {
-	start := 0
-	for start < len(s) && (s[start] <= 0x20 || s[start] == 0x7f) {
-		start++
-	}
-	end := len(s)
-	for end > start && (s[end-1] <= 0x20 || s[end-1] == 0x7f) {
-		end--
-	}
-	return s[start:end]
 }

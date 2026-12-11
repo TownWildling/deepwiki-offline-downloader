@@ -2,7 +2,6 @@ package site
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -246,15 +245,15 @@ func TestBuildWithCachedCode(t *testing.T) {
 	if !strings.Contains(overviewHTML, `<div class="dw-diagram"`) {
 		t.Errorf("missing interactive Mermaid .dw-diagram container")
 	}
-	if !strings.Contains(overviewHTML, `<script type="text/plain" class="dw-mermaid-src">flowchart TD`) {
-		t.Errorf("missing hidden Mermaid script source")
+	if !strings.Contains(overviewHTML, `<pre class="dw-mermaid-src" hidden="">flowchart TD`) {
+		t.Errorf("missing hidden Mermaid source container")
 	}
 	if strings.Contains(overviewHTML, `language-mermaid`) || strings.Contains(overviewHTML, `<pre><code>flowchart TD`) {
 		t.Errorf("raw mermaid code block must not appear in human site HTML")
 	}
 	// Non-mermaid fenced code block should be Chroma highlighted
-	if !strings.Contains(overviewHTML, `class="chroma"`) {
-		t.Errorf("expected Chroma syntax-highlighted code block")
+	if !strings.Contains(overviewHTML, `class="chroma"`) || !strings.Contains(overviewHTML, `<span class="kn">package</span>`) || !strings.Contains(overviewHTML, `data-copy-code=""`) {
+		t.Errorf("expected Chroma syntax-highlighted code block with copy button")
 	}
 
 	// 7. Cached code citations point to local /code/ and NOT GitHub
@@ -849,7 +848,7 @@ func TestBuildSanitizesArticleMarkdownHTML(t *testing.T) {
 	archive.Articles["1-overview"] = strings.Join([]string{
 		"# Overview",
 		"",
-		"Intro paragraph with [safe link](https://example.com/docs) and [blocked link](javascript:void(0)).",
+		"Intro paragraph with [safe link](https://example.com/docs), [blocked link](javascript:void(0)), [data link](data:text/html,hi), [vb link](vbscript:msgbox(1)), and ![bad img](javascript:alert(1)).",
 		"",
 		"| Name | Value |",
 		"| :--- | ---: |",
@@ -910,7 +909,7 @@ func TestBuildSanitizesArticleMarkdownHTML(t *testing.T) {
 		"dwInlineMarker",
 		"dwSvgMarker",
 		"raw-input-marker",
-		"<script>",
+		"<script",
 		"<svg",
 		"<iframe",
 		"<object",
@@ -919,6 +918,8 @@ func TestBuildSanitizesArticleMarkdownHTML(t *testing.T) {
 		"onmouseover=",
 		"onerror=",
 		"javascript:",
+		"vbscript:",
+		"data:text/html",
 	} {
 		if strings.Contains(strings.ToLower(articleBody), strings.ToLower(forbidden)) {
 			t.Errorf("article body still contains forbidden substring %q:\n%s", forbidden, articleBody)
@@ -933,7 +934,8 @@ func TestBuildSanitizesArticleMarkdownHTML(t *testing.T) {
 		`<img src="/assets/arch.png" alt="Arch diagram">`,
 		`style="text-align: right"`,
 		`<input checked="" disabled="" type="checkbox">`,
-		`<script type="text/plain" class="dw-mermaid-src">flowchart TD`,
+		`<pre class="dw-mermaid-src" hidden="">flowchart TD`,
+		`data-action="zoom-in"`,
 	} {
 		if !strings.Contains(articleBody, want) {
 			t.Errorf("article body missing expected safe HTML %q:\n%s", want, articleBody)
@@ -942,6 +944,17 @@ func TestBuildSanitizesArticleMarkdownHTML(t *testing.T) {
 
 	if !strings.Contains(pageHTML, "<details><summary>Relevant source files</summary>") {
 		t.Errorf("footer missing Relevant source files details/summary block")
+	}
+}
+
+func TestRenderArticleMarkdownDoesNotBreakOutOfOpenAttribute(t *testing.T) {
+	md := "<h1 id=\"\n\n- [x] item\n\n<div>\">Title</h1></div>\n"
+	htmlOut, _, _, err := renderArticleMarkdown(md, nil, "", nil, nil, nil)
+	if err != nil {
+		t.Fatalf("renderArticleMarkdown error: %v", err)
+	}
+	if strings.Contains(htmlOut, `<input checked="" disabled="" type="checkbox">`) {
+		t.Fatalf("post-sanitization splicing injected raw checkbox tag inside attribute:\n%s", htmlOut)
 	}
 }
 
@@ -997,31 +1010,6 @@ process.stdout.write(JSON.stringify(calls));
 	return nil
 }
 
-type errReader struct{ err error }
-
-func (r errReader) Read([]byte) (int, error) { return 0, r.err }
-
-func TestRenderArticleMarkdownFailsWhenNonceReadFails(t *testing.T) {
-	orig := rand.Reader
-	readErr := errors.New("entropy unavailable")
-	rand.Reader = errReader{err: readErr}
-	t.Cleanup(func() { rand.Reader = orig })
-
-	const zeroSlot = "DWTRUSTED000000000000000000000000I0E"
-	md := "```go\npackage p\n```\n\n" +
-		`<img alt="` + zeroSlot + `" src="arch.png">` + "\n"
-	htmlOut, _, _, err := renderArticleMarkdown(md, nil, "", nil, nil, nil)
-	if err == nil {
-		t.Fatalf("render succeeded after the nonce read failed:\n%s", htmlOut)
-	}
-	if !errors.Is(err, readErr) {
-		t.Fatalf("render err = %v, want the nonce read error", err)
-	}
-	if htmlOut != "" {
-		t.Fatalf("failed nonce read still returned HTML:\n%s", htmlOut)
-	}
-}
-
 func TestBuildMermaidUsesStrictSecurityLevel(t *testing.T) {
 	nodePath, err := exec.LookPath("node")
 	if err != nil {
@@ -1073,7 +1061,7 @@ func TestBuildMermaidUsesStrictSecurityLevel(t *testing.T) {
 	for _, want := range []string{
 		`<div class="dw-diagram"`,
 		`<div class="dw-diagram-canvas"></div>`,
-		`<script type="text/plain" class="dw-mermaid-src">flowchart TD`,
+		`<pre class="dw-mermaid-src" hidden="">flowchart TD`,
 	} {
 		if !strings.Contains(overviewHTML, want) {
 			t.Errorf("overview page missing expected Mermaid SVG container markup %q", want)
