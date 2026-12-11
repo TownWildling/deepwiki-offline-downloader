@@ -165,8 +165,13 @@ func Serve(ctx context.Context, opts Options) error {
 		return err
 	}
 
+	handler := NewHandler(opts.Dir)
+	if isLoopbackAddr(ln.Addr()) {
+		handler = requireLoopbackHost(handler)
+	}
+
 	srv := &http.Server{
-		Handler:           NewHandler(opts.Dir),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -242,6 +247,59 @@ func probeHost(host string) string {
 	default:
 		return host
 	}
+}
+
+func isLoopbackAddr(addr net.Addr) bool {
+	tcpAddr, ok := addr.(*net.TCPAddr)
+	return ok && tcpAddr.IP != nil && tcpAddr.IP.IsLoopback()
+}
+
+func requireLoopbackHost(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isAllowedLoopbackHost(r.Host) {
+			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isAllowedLoopbackHost(hostHeader string) bool {
+	if hostHeader == "" {
+		return false
+	}
+	host := hostHeader
+	if h, port, err := net.SplitHostPort(hostHeader); err == nil {
+		if !isValidPort(port) {
+			return false
+		}
+		host = h
+	} else if hostHeader == "[::1]" {
+		return true
+	} else if strings.Contains(hostHeader, ":") {
+		return false
+	}
+	switch strings.ToLower(host) {
+	case "localhost", "127.0.0.1":
+		return !strings.HasPrefix(hostHeader, "[")
+	case "::1":
+		return strings.HasPrefix(hostHeader, "[::1]:")
+	default:
+		return false
+	}
+}
+
+func isValidPort(port string) bool {
+	if port == "" {
+		return false
+	}
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= maxPortNumber
 }
 
 func waitForReady(ctx context.Context, probeURL string, serveErr <-chan error) error {
