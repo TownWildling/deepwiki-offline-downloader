@@ -259,3 +259,106 @@ func TestEnsureCleanupOnFailedCheckout(t *testing.T) {
 		t.Fatalf("expected incomplete cache dir %q to be deleted on failure, stat err: %v", cacheDir, statErr)
 	}
 }
+
+func initTestRepoWithSymlink(t *testing.T, linkName, linkTarget string) (repoURL string, commitHash string) {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "sindresorhus-awesome")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	runTestGit(t, dir, "init")
+	runTestGit(t, dir, "config", "user.email", "test@example.com")
+	runTestGit(t, dir, "config", "user.name", "Test User")
+	runTestGit(t, dir, "config", "uploadpack.allowFilter", "true")
+
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# sindresorhus/awesome\n"), 0o644); err != nil {
+		t.Fatalf("write README.md: %v", err)
+	}
+	if err := os.Symlink(linkTarget, filepath.Join(dir, linkName)); err != nil {
+		t.Skipf("symlinks unsupported in test environment: %v", err)
+	}
+
+	runTestGit(t, dir, "add", ".")
+	runTestGit(t, dir, "commit", "-m", "add symlink")
+	sha := strings.TrimSpace(runTestGit(t, dir, "rev-parse", "HEAD"))
+	return "file://" + filepath.ToSlash(dir), sha
+}
+
+func TestEnsureReplacesMetadataSymlinkWithoutFollowing(t *testing.T) {
+	cases := []struct {
+		name       string
+		mode       Mode
+		citedFiles []string
+		dangling   bool
+	}{
+		{
+			name: "full-code existing outside target",
+			mode: ModeFull,
+		},
+		{
+			name:     "full-code dangling outside target",
+			mode:     ModeFull,
+			dangling: true,
+		},
+		{
+			name:       "cited-code existing outside target",
+			mode:       ModeCited,
+			citedFiles: []string{metadataFilename, "README.md"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			outsideDir := t.TempDir()
+			outsideTarget := filepath.Join(outsideDir, "sentinel.txt")
+			const sentinel = "original outside content\n"
+			if !tc.dangling {
+				if err := os.WriteFile(outsideTarget, []byte(sentinel), 0o644); err != nil {
+					t.Fatalf("write outside target: %v", err)
+				}
+			}
+
+			repoURL, sha := initTestRepoWithSymlink(t, metadataFilename, outsideTarget)
+			cacheRoot := t.TempDir()
+
+			res, err := Ensure(context.Background(), Options{
+				GitHubURL:  repoURL,
+				CommitHash: sha,
+				CacheRoot:  cacheRoot,
+				Mode:       tc.mode,
+				CitedFiles: tc.citedFiles,
+			})
+			if err != nil {
+				t.Fatalf("Ensure(%s) error: %v", tc.mode, err)
+			}
+
+			if tc.dangling {
+				if _, err := os.Lstat(outsideTarget); !os.IsNotExist(err) {
+					t.Fatalf("outside dangling target was created: lstat err = %v", err)
+				}
+			} else {
+				got, err := os.ReadFile(outsideTarget)
+				if err != nil {
+					t.Fatalf("read outside target: %v", err)
+				}
+				if string(got) != sentinel {
+					t.Fatalf("outside target overwritten: got %q, want %q", string(got), sentinel)
+				}
+			}
+
+			metaPath := filepath.Join(res.CacheDir, metadataFilename)
+			info, err := os.Lstat(metaPath)
+			if err != nil {
+				t.Fatalf("lstat %s: %v", metaPath, err)
+			}
+			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				t.Fatalf("%s mode = %v, want regular file replacing symlink", metadataFilename, info.Mode())
+			}
+
+			meta, ok := readMetadata(res.CacheDir)
+			if !ok || !meta.Complete || meta.CommitHash != sha || meta.Mode != tc.mode {
+				t.Fatalf("unexpected metadata: %+v (ok=%v)", meta, ok)
+			}
+		})
+	}
+}
