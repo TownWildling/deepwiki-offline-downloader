@@ -28,6 +28,7 @@ import (
 	"github.com/yuin/goldmark/extension"
 	"github.com/yuin/goldmark/parser"
 	"github.com/yuin/goldmark/renderer"
+	gmhtml "github.com/yuin/goldmark/renderer/html"
 	"github.com/yuin/goldmark/text"
 	"github.com/yuin/goldmark/util"
 )
@@ -426,13 +427,15 @@ func writeArchiveAssets(ctx context.Context, outDir string, assets map[string][]
 type articleMarkdownEngine struct {
 	md      goldmark.Markdown
 	fcr     *fencedCodeRenderer
+	trusted trustedSlots
 	htmlBuf bytes.Buffer
 }
 
 var markdownEnginePool = sync.Pool{
 	New: func() any {
-		fcr := &fencedCodeRenderer{}
-		md := goldmark.New(
+		eng := &articleMarkdownEngine{}
+		eng.fcr = &fencedCodeRenderer{trusted: &eng.trusted}
+		eng.md = goldmark.New(
 			goldmark.WithExtensions(
 				extension.GFM,
 			),
@@ -440,12 +443,13 @@ var markdownEnginePool = sync.Pool{
 				parser.WithAutoHeadingID(),
 			),
 			goldmark.WithRendererOptions(
+				gmhtml.WithUnsafe(),
 				renderer.WithNodeRenderers(
-					util.Prioritized(fcr, 100),
+					util.Prioritized(eng.fcr, 100),
 				),
 			),
 		)
-		return &articleMarkdownEngine{md: md, fcr: fcr}
+		return eng
 	},
 }
 
@@ -519,6 +523,7 @@ func renderArticleMarkdown(md string, spans []citation.Span, basePath string, id
 	eng := markdownEnginePool.Get().(*articleMarkdownEngine)
 	defer markdownEnginePool.Put(eng)
 	eng.fcr.diagramCount = 0
+	eng.trusted.reset()
 
 	src := []byte(rewritten)
 	doc := eng.md.Parser().Parse(text.NewReader(src))
@@ -618,13 +623,15 @@ func renderArticleMarkdown(md string, spans []citation.Span, basePath string, id
 		return "", nil, "", err
 	}
 
-	// Rewrite any raw HTML src="../assets/..." or href="../assets/..."
-	htmlStr := eng.htmlBuf.String()
+	// Sanitize full rendered HTML with bluemonday before rewriting asset paths
+	// and restoring trusted Chroma/Mermaid/citation fragments.
+	htmlStr := articleRawHTMLPolicy.Sanitize(eng.htmlBuf.String())
 	if strings.Contains(htmlStr, "../assets/") {
 		assetPrefix := basePath + "/assets/"
 		htmlStr = strings.ReplaceAll(htmlStr, `src="../assets/`, `src="`+assetPrefix)
 		htmlStr = strings.ReplaceAll(htmlStr, `href="../assets/`, `href="`+assetPrefix)
 	}
+	htmlStr = eng.trusted.restore(htmlStr)
 
 	return htmlStr, headings, collapseWhitespace(plainBuf.String()), nil
 }

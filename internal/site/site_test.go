@@ -855,6 +855,8 @@ func TestBuildSanitizesArticleMarkdownHTML(t *testing.T) {
 		`<embed src="https://example.com/emb">`,
 		"",
 		`<a href="javascript:void(0)" onclick="return false">Raw blocked link</a>`,
+		`<a href="java&#x0a;script:alert(1)">Obfuscated link</a>`,
+		`<svg><script>var dwSvgMarker = 1;</script></svg>`,
 		`<img src="../assets/arch.png" alt="Arch diagram" onerror="return false">`,
 		"",
 		`<details open onclick="return false"><summary onmouseover="return false">Notes</summary>`,
@@ -892,7 +894,10 @@ func TestBuildSanitizesArticleMarkdownHTML(t *testing.T) {
 
 	for _, forbidden := range []string{
 		"dwSanitizeMarker",
+		"dwInlineMarker",
+		"dwSvgMarker",
 		"<script>",
+		"<svg",
 		"<iframe",
 		"<object",
 		"<embed",
@@ -907,7 +912,7 @@ func TestBuildSanitizesArticleMarkdownHTML(t *testing.T) {
 	}
 
 	for _, want := range []string{
-		`<details open><summary>Notes</summary>`,
+		`<details open=""><summary>Notes</summary>`,
 		"Structural details body.",
 		"</details>",
 		`href="https://example.com/docs"`,

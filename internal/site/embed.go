@@ -20,17 +20,19 @@ var (
 	embeddedAssetPathErr   error
 )
 
+func foldCaseRune(r rune) rune {
+	return unicode.ToLower(unicode.ToUpper(r))
+}
+
 // canonicalAssetPath normalizes a slash-separated asset path to the form
 // Windows and case-insensitive APFS equate: trailing Win32 dots and spaces
-// are stripped per segment, and runes are case-folded via ToLower(ToUpper(r))
-// so Unicode pairs such as U+017F ('\u017f' -> 's') and U+0131 ('\u0131' -> 'i') match.
+// are stripped per segment, and runes are case-folded via foldCaseRune so
+// Unicode pairs such as U+017F ('\u017f' -> 's') and U+0131 ('\u0131' -> 'i') match.
 func canonicalAssetPath(rel string) string {
 	segs := strings.Split(rel, "/")
 	for i, seg := range segs {
 		seg = strings.TrimRight(seg, ". ")
-		segs[i] = strings.Map(func(r rune) rune {
-			return unicode.ToLower(unicode.ToUpper(r))
-		}, seg)
+		segs[i] = strings.Map(foldCaseRune, seg)
 	}
 	return strings.Join(segs, "/")
 }

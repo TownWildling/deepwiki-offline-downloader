@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"deepwiki-site/internal/highlight"
-	"deepwiki-site/internal/schema"
 
 	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/renderer"
@@ -32,72 +31,25 @@ func (n *citationNode) Dump(source []byte, level int) {
 // other fenced code blocks with Chroma syntax highlighting, and citationNode inlines.
 type fencedCodeRenderer struct {
 	diagramCount int
+	trusted      *trustedSlots
 }
 
 func (r *fencedCodeRenderer) RegisterFuncs(reg renderer.NodeRendererFuncRegisterer) {
 	reg.Register(ast.KindFencedCodeBlock, r.renderFencedCodeBlock)
 	reg.Register(kindCitation, r.renderCitation)
-	reg.Register(ast.KindHTMLBlock, r.renderHTMLBlock)
-	reg.Register(ast.KindRawHTML, r.renderRawHTML)
-	reg.Register(ast.KindAutoLink, r.renderAutoLink)
 }
 
-func (r *fencedCodeRenderer) renderHTMLBlock(w util.BufWriter, source []byte, node ast.Node, entering bool) (ast.WalkStatus, error) {
-	if !entering {
-		return ast.WalkContinue, nil
+func (r *fencedCodeRenderer) writeTrusted(w util.BufWriter, fragment string) {
+	if r.trusted != nil {
+		_, _ = w.WriteString(r.trusted.add(fragment))
+		return
 	}
-	n := node.(*ast.HTMLBlock)
-	var buf strings.Builder
-	for i := 0; i < n.Lines().Len(); i++ {
-		seg := n.Lines().At(i)
-		buf.Write(seg.Value(source))
-	}
-	if n.HasClosure() {
-		buf.Write(n.ClosureLine.Value(source))
-	}
-	_, _ = w.WriteString(sanitizeRawHTML(buf.String()))
-	return ast.WalkSkipChildren, nil
-}
-
-func (r *fencedCodeRenderer) renderRawHTML(w util.BufWriter, source []byte, node ast.Node, entering bool) (ast.WalkStatus, error) {
-	if !entering {
-		return ast.WalkSkipChildren, nil
-	}
-	n := node.(*ast.RawHTML)
-	var buf strings.Builder
-	for i := 0; i < n.Segments.Len(); i++ {
-		seg := n.Segments.At(i)
-		buf.Write(seg.Value(source))
-	}
-	_, _ = w.WriteString(sanitizeRawHTML(buf.String()))
-	return ast.WalkSkipChildren, nil
-}
-
-func (r *fencedCodeRenderer) renderAutoLink(w util.BufWriter, source []byte, node ast.Node, entering bool) (ast.WalkStatus, error) {
-	if !entering {
-		return ast.WalkContinue, nil
-	}
-	n := node.(*ast.AutoLink)
-	rawURL := n.URL(source)
-	label := n.Label(source)
-	if n.AutoLinkType != ast.AutoLinkEmail && !schema.IsSafeArticleURL(string(rawURL)) {
-		_, _ = w.Write(util.EscapeHTML(label))
-		return ast.WalkContinue, nil
-	}
-	_, _ = w.WriteString(`<a href="`)
-	if n.AutoLinkType == ast.AutoLinkEmail && !strings.HasPrefix(strings.ToLower(string(rawURL)), "mailto:") {
-		_, _ = w.WriteString("mailto:")
-	}
-	_, _ = w.Write(util.EscapeHTML(util.URLEscape(rawURL, false)))
-	_, _ = w.WriteString(`">`)
-	_, _ = w.Write(util.EscapeHTML(label))
-	_, _ = w.WriteString(`</a>`)
-	return ast.WalkContinue, nil
+	_, _ = w.WriteString(fragment)
 }
 
 func (r *fencedCodeRenderer) renderCitation(w util.BufWriter, _ []byte, node ast.Node, entering bool) (ast.WalkStatus, error) {
 	if entering {
-		_, _ = w.WriteString(node.(*citationNode).html)
+		r.writeTrusted(w, node.(*citationNode).html)
 	}
 	return ast.WalkSkipChildren, nil
 }
@@ -119,7 +71,7 @@ func (r *fencedCodeRenderer) renderFencedCodeBlock(w util.BufWriter, source []by
 	if strings.EqualFold(lang, "mermaid") {
 		r.diagramCount++
 		safeSrc := escapeScriptContent(strings.TrimSpace(code))
-		fmt.Fprintf(w, `<div class="dw-diagram" data-diagram-id="diagram-%d">`+
+		frag := fmt.Sprintf(`<div class="dw-diagram" data-diagram-id="diagram-%d">`+
 			`<div class="dw-diagram-toolbar">`+
 			`<span class="dw-diagram-label">Diagram</span>`+
 			`<div class="dw-diagram-controls">`+
@@ -132,6 +84,7 @@ func (r *fencedCodeRenderer) renderFencedCodeBlock(w util.BufWriter, source []by
 			`<script type="text/plain" class="dw-mermaid-src">%s</script>`+
 			`</div>`+"\n",
 			r.diagramCount, safeSrc)
+		r.writeTrusted(w, frag)
 		return ast.WalkSkipChildren, nil
 	}
 
@@ -140,14 +93,16 @@ func (r *fencedCodeRenderer) renderFencedCodeBlock(w util.BufWriter, source []by
 	if label == "" && langName != "" && langName != "fallback" {
 		label = langName
 	}
-	_, _ = w.WriteString(`<div class="dw-codeblock">`)
+	var out strings.Builder
+	out.WriteString(`<div class="dw-codeblock">`)
 	if label != "" {
-		fmt.Fprintf(w, `<div class="dw-codeblock-header"><span class="dw-codeblock-lang">%s</span><button type="button" class="dw-copy-btn" data-copy-code>Copy</button></div>`, html.EscapeString(label))
+		fmt.Fprintf(&out, `<div class="dw-codeblock-header"><span class="dw-codeblock-lang">%s</span><button type="button" class="dw-copy-btn" data-copy-code>Copy</button></div>`, html.EscapeString(label))
 	} else {
-		_, _ = w.WriteString(`<div class="dw-codeblock-header"><span class="dw-codeblock-lang">code</span><button type="button" class="dw-copy-btn" data-copy-code>Copy</button></div>`)
+		out.WriteString(`<div class="dw-codeblock-header"><span class="dw-codeblock-lang">code</span><button type="button" class="dw-copy-btn" data-copy-code>Copy</button></div>`)
 	}
-	_, _ = w.WriteString(highlighted)
-	_, _ = w.WriteString("</div>\n")
+	out.WriteString(highlighted)
+	out.WriteString("</div>\n")
+	r.writeTrusted(w, out.String())
 	return ast.WalkSkipChildren, nil
 }
 
