@@ -19,21 +19,6 @@ const (
 	maxZipTotalBytes int64 = 256 << 20
 )
 
-var errNotRegularFile = errors.New("not a regular file")
-
-func splitNoFollowRel(rel string) ([]string, error) {
-	if rel == "" {
-		return nil, errNotRegularFile
-	}
-	parts := strings.Split(rel, "/")
-	for _, part := range parts {
-		if part == "" || part == "." || part == ".." {
-			return nil, errNotRegularFile
-		}
-	}
-	return parts, nil
-}
-
 // LoadArchive reads and validates a DeepWiki archive from either a plain directory or a .zip file.
 // Zip archives may store manifest.json at the root or inside a single top-level wrapper directory.
 func LoadArchive(ctx context.Context, archivePath string) (*Archive, error) {
@@ -58,7 +43,7 @@ func loadFromDir(ctx context.Context, root string) (*Archive, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	dirRoot, err := openNoFollowDir(root)
+	dirRoot, err := OpenNoFollowDir(root)
 	if err != nil {
 		return nil, fmt.Errorf("open archive dir %q: %w", root, err)
 	}
@@ -150,30 +135,26 @@ func loadFromZipWithLimits(ctx context.Context, zipPath string, maxEntryBytes, m
 			return nil, err
 		}
 		remaining := maxTotalBytes - totalRead
-		if f.UncompressedSize64 > uint64(maxEntryBytes) {
-			return nil, fmt.Errorf("zip entry %q exceeds max uncompressed size (%d bytes)", f.Name, maxEntryBytes)
+		limit := maxEntryBytes
+		limitErr := fmt.Errorf("zip entry %q exceeds max uncompressed size (%d bytes)", f.Name, maxEntryBytes)
+		if remaining < limit {
+			limit = remaining
+			limitErr = fmt.Errorf("zip archive exceeds max total uncompressed size (%d bytes)", maxTotalBytes)
 		}
-		if f.UncompressedSize64 > uint64(remaining) {
-			return nil, fmt.Errorf("zip archive exceeds max total uncompressed size (%d bytes)", maxTotalBytes)
+		if f.UncompressedSize64 > uint64(limit) {
+			return nil, limitErr
 		}
 		rc, err := f.Open()
 		if err != nil {
 			return nil, err
 		}
 		defer rc.Close()
-		limit := maxEntryBytes
-		if remaining < limit {
-			limit = remaining
-		}
 		data, err := io.ReadAll(io.LimitReader(rc, limit+1))
 		if err != nil {
 			return nil, err
 		}
-		if int64(len(data)) > maxEntryBytes {
-			return nil, fmt.Errorf("zip entry %q exceeds max uncompressed size (%d bytes)", f.Name, maxEntryBytes)
-		}
-		if int64(len(data)) > remaining {
-			return nil, fmt.Errorf("zip archive exceeds max total uncompressed size (%d bytes)", maxTotalBytes)
+		if int64(len(data)) > limit {
+			return nil, limitErr
 		}
 		totalRead += int64(len(data))
 		return data, nil
@@ -209,38 +190,44 @@ func loadFromZipWithLimits(ctx context.Context, zipPath string, maxEntryBytes, m
 	}
 
 	for rel, f := range entries {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
 		switch {
 		case strings.HasPrefix(rel, "assets/"):
-			if _, loaded := arch.Assets[rel]; loaded {
-				continue
+			if err := loadArchiveMap(ctx, arch.Assets, rel, "asset", func() ([]byte, error) {
+				return readZipEntry(f)
+			}, false); err != nil {
+				return nil, err
 			}
-			data, err := readZipEntry(f)
-			if err != nil {
-				if ctx.Err() != nil {
-					return nil, ctx.Err()
-				}
-				return nil, fmt.Errorf("read asset %s: %w", rel, err)
-			}
-			arch.Assets[rel] = data
 		case strings.HasPrefix(rel, "diagrams/"):
-			if _, loaded := arch.Diagrams[rel]; loaded {
-				continue
+			if err := loadArchiveMap(ctx, arch.Diagrams, rel, "diagram", func() ([]byte, error) {
+				return readZipEntry(f)
+			}, false); err != nil {
+				return nil, err
 			}
-			data, err := readZipEntry(f)
-			if err != nil {
-				if ctx.Err() != nil {
-					return nil, ctx.Err()
-				}
-				return nil, fmt.Errorf("read diagram %s: %w", rel, err)
-			}
-			arch.Diagrams[rel] = string(data)
 		}
 	}
 
 	return arch, nil
+}
+
+func loadArchiveMap[T ~[]byte | ~string](ctx context.Context, dst map[string]T, rel, kind string, read func() ([]byte, error), ignoreMissing bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, loaded := dst[rel]; loaded {
+		return nil
+	}
+	data, err := read()
+	if err != nil {
+		if ignoreMissing && errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("read %s %s: %w", kind, rel, err)
+	}
+	dst[rel] = T(data)
+	return nil
 }
 
 func normalizeZipEntryName(name string) string {
@@ -347,20 +334,11 @@ func assembleArchive(ctx context.Context, manifestBytes []byte, readFile func(re
 		if err != nil {
 			continue
 		}
-		if _, loaded := arch.Assets[cleaned]; loaded {
-			continue
+		if err := loadArchiveMap(ctx, arch.Assets, cleaned, "asset", func() ([]byte, error) {
+			return readFile(cleaned)
+		}, true); err != nil {
+			return nil, err
 		}
-		data, err := readFile(cleaned)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			return nil, fmt.Errorf("read asset %s: %w", cleaned, err)
-		}
-		arch.Assets[cleaned] = data
 	}
 
 	for _, diag := range m.Diagrams {
@@ -371,20 +349,11 @@ func assembleArchive(ctx context.Context, manifestBytes []byte, readFile func(re
 		if err != nil {
 			continue
 		}
-		if _, loaded := arch.Diagrams[cleaned]; loaded {
-			continue
+		if err := loadArchiveMap(ctx, arch.Diagrams, cleaned, "diagram", func() ([]byte, error) {
+			return readFile(cleaned)
+		}, true); err != nil {
+			return nil, err
 		}
-		data, err := readFile(cleaned)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			return nil, fmt.Errorf("read diagram %s: %w", cleaned, err)
-		}
-		arch.Diagrams[cleaned] = string(data)
 	}
 
 	return arch, nil

@@ -211,52 +211,36 @@ func canReuseCache(meta CacheMetadata, requestedMode Mode, commitHash string, ci
 	default:
 		return false
 	}
-	root, err := os.OpenRoot(cacheDir)
+	root, err := schema.OpenNoFollowDir(cacheDir)
 	if err != nil {
 		return false
 	}
 	defer root.Close()
+	hasRegular := func(rel string) bool {
+		cleaned, err := schema.CleanRel(rel)
+		if err != nil {
+			return false
+		}
+		f, err := root.OpenRegular(cleaned)
+		if err != nil {
+			return false
+		}
+		_ = f.Close()
+		return true
+	}
 	for _, f := range meta.AllFiles {
-		if !isRegularInRoot(root, f) {
+		if !hasRegular(f) {
 			return false
 		}
 	}
 	if checkCited {
 		for _, f := range citedFiles {
-			if !isRegularInRoot(root, f) {
+			if !hasRegular(f) {
 				return false
 			}
 		}
 	}
 	return true
-}
-
-func isRegularInRoot(root *os.Root, rel string) bool {
-	cleaned, err := schema.CleanRel(rel)
-	if err != nil {
-		return false
-	}
-	parts := strings.Split(cleaned, "/")
-	cur := ""
-	var info os.FileInfo
-	for i, part := range parts {
-		if i == 0 {
-			cur = part
-		} else {
-			cur = cur + "/" + part
-		}
-		info, err = root.Lstat(filepath.FromSlash(cur))
-		if err != nil {
-			return false
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return false
-		}
-		if i < len(parts)-1 && !info.IsDir() {
-			return false
-		}
-	}
-	return info != nil && info.Mode().IsRegular()
 }
 
 func cloneAndCheckout(ctx context.Context, gitBin string, opts Options, cacheDir string, citedFiles []string) error {
@@ -553,6 +537,9 @@ func readMetadata(cacheDir string) (CacheMetadata, bool) {
 	return meta, true
 }
 
+// createTempFile opens a new O_EXCL temp file with perm so the kernel applies
+// the process umask atomically (os.CreateTemp hardcodes 0600, and os.Chmod
+// does not apply umask).
 func createTempFile(dir, prefix string, perm os.FileMode) (*os.File, error) {
 	var buf [8]byte
 	for range 16 {

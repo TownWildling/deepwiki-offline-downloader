@@ -982,9 +982,9 @@ func TestNoFollowDirRejectsSymlinksOnOpen(t *testing.T) {
 			t.Fatalf("hardlink page.md: %v", err)
 		}
 
-		d, err := openNoFollowDir(root)
+		d, err := OpenNoFollowDir(root)
 		if err != nil {
-			t.Fatalf("openNoFollowDir: %v", err)
+			t.Fatalf("OpenNoFollowDir: %v", err)
 		}
 		defer d.Close()
 
@@ -1004,8 +1004,8 @@ func TestNoFollowDirRejectsSymlinksOnOpen(t *testing.T) {
 		}
 
 		got, err = d.readRegularFile("articles/page.md")
-		if !errors.Is(err, errNotRegularFile) {
-			t.Fatalf("readRegularFile(symlink) err = %v, want errNotRegularFile", err)
+		if !errors.Is(err, ErrNotRegularFile) {
+			t.Fatalf("readRegularFile(symlink) err = %v, want ErrNotRegularFile", err)
 		}
 		if len(got) != 0 {
 			t.Fatalf("readRegularFile(symlink) returned %q, want empty", string(got))
@@ -1024,15 +1024,15 @@ func TestNoFollowDirRejectsSymlinksOnOpen(t *testing.T) {
 			t.Fatalf("symlink articles: %v", err)
 		}
 
-		d, err := openNoFollowDir(root)
+		d, err := OpenNoFollowDir(root)
 		if err != nil {
-			t.Fatalf("openNoFollowDir: %v", err)
+			t.Fatalf("OpenNoFollowDir: %v", err)
 		}
 		defer d.Close()
 
 		got, err := d.readRegularFile("articles/nested/page.md")
-		if !errors.Is(err, errNotRegularFile) {
-			t.Fatalf("readRegularFile(intermediate symlink) err = %v, want errNotRegularFile", err)
+		if !errors.Is(err, ErrNotRegularFile) {
+			t.Fatalf("readRegularFile(intermediate symlink) err = %v, want ErrNotRegularFile", err)
 		}
 		if len(got) != 0 {
 			t.Fatalf("readRegularFile(intermediate symlink) returned %q, want empty", string(got))
@@ -1051,9 +1051,9 @@ func TestNoFollowDirRejectsSymlinksOnOpen(t *testing.T) {
 			t.Fatalf("symlink assets: %v", err)
 		}
 
-		d, err := openNoFollowDir(root)
+		d, err := OpenNoFollowDir(root)
 		if err != nil {
-			t.Fatalf("openNoFollowDir: %v", err)
+			t.Fatalf("OpenNoFollowDir: %v", err)
 		}
 		defer d.Close()
 

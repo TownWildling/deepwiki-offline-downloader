@@ -15,8 +15,6 @@ import (
 	"deepwiki-site/internal/schema"
 )
 
-var errNotRegularFile = errors.New("not a regular file")
-
 var copyBufPool = sync.Pool{
 	New: func() any {
 		buf := make([]byte, 64*1024)
@@ -76,45 +74,45 @@ func copyCachedCodeAndIndex(ctx context.Context, outDir string, cache *codecache
 		return 0, fmt.Errorf("model: create code dir: %w", err)
 	}
 
-	cacheRoot, err := os.OpenRoot(cache.CacheDir)
+	cacheRoot, err := schema.OpenNoFollowDir(cache.CacheDir)
 	if err != nil {
 		return 0, fmt.Errorf("model: open cache dir: %w", err)
 	}
 	defer cacheRoot.Close()
 
-	skipped := make([]bool, len(jobs))
+	copied := make([]string, len(jobs))
 	if err := parallel(ctx, len(jobs), func(idx int) error {
 		job := jobs[idx]
 		bufPtr := copyBufPool.Get().(*[]byte)
 		defer copyBufPool.Put(bufPtr)
 		if err := copyFileBuffered(cacheRoot, job.cleaned, job.dst, *bufPtr); err != nil {
-			if err == errNotRegularFile {
-				skipped[idx] = true
+			if errors.Is(err, schema.ErrNotRegularFile) {
 				return nil
 			}
 			return fmt.Errorf("model: copy cached file %q: %w", job.cleaned, err)
 		}
+		copied[idx] = job.cleaned
 		return nil
 	}); err != nil {
 		return 0, err
 	}
 
-	copiedJobs := make([]copyJob, 0, len(jobs))
-	for i, job := range jobs {
-		if !skipped[i] {
-			copiedJobs = append(copiedJobs, job)
+	cleanedPaths := copied[:0]
+	for _, p := range copied {
+		if p != "" {
+			cleanedPaths = append(cleanedPaths, p)
 		}
 	}
 
 	var idx strings.Builder
-	idx.Grow(len(copiedJobs) * 64)
+	idx.Grow(len(cleanedPaths) * 64)
 	var citedPaths []string
-	for _, job := range copiedJobs {
+	for _, cleaned := range cleanedPaths {
 		idx.WriteString("code/")
-		idx.WriteString(job.cleaned)
-		if mode == codecache.ModeFull && cache.CitedFiles[job.cleaned] {
+		idx.WriteString(cleaned)
+		if mode == codecache.ModeFull && cache.CitedFiles[cleaned] {
 			idx.WriteString(" [cited]\n")
-			citedPaths = append(citedPaths, job.cleaned)
+			citedPaths = append(citedPaths, cleaned)
 		} else {
 			idx.WriteByte('\n')
 		}
@@ -136,10 +134,6 @@ func copyCachedCodeAndIndex(ctx context.Context, outDir string, cache *codecache
 		}
 	}
 
-	cleanedPaths := make([]string, len(copiedJobs))
-	for i, job := range copiedJobs {
-		cleanedPaths[i] = job.cleaned
-	}
 	treeText := renderCodeTree(cleanedPaths, cache.CitedFiles, mode)
 	if err := writeFile(filepath.Join(outDir, "code-tree.txt"), []byte(treeText)); err != nil {
 		return 0, fmt.Errorf("model: write code-tree.txt: %w", err)
@@ -151,13 +145,13 @@ func copyCachedCodeAndIndex(ctx context.Context, outDir string, cache *codecache
 			CommitHash:  cache.CommitHash,
 			Mode:        string(mode),
 			FileCount:   len(files),
-			CopiedCount: len(copiedJobs),
+			CopiedCount: len(cleanedPaths),
 		}); err != nil {
 			return 0, fmt.Errorf("model: write code cache marker: %w", err)
 		}
 	}
 
-	return len(copiedJobs), nil
+	return len(cleanedPaths), nil
 }
 
 const (
@@ -304,55 +298,14 @@ func writeSummaryCodeTree(b *strings.Builder, node *treeDirNode, depth int, mode
 	}
 }
 
-func openRegularNoFollow(root *os.Root, rel string) (*os.File, error) {
-	parts := strings.Split(rel, "/")
-	cur := ""
-	var info os.FileInfo
-	for i, part := range parts {
-		if i == 0 {
-			cur = part
-		} else {
-			cur = cur + "/" + part
-		}
-		var err error
-		info, err = root.Lstat(filepath.FromSlash(cur))
-		if err != nil {
-			return nil, err
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return nil, errNotRegularFile
-		}
-		if i < len(parts)-1 && !info.IsDir() {
-			return nil, errNotRegularFile
-		}
-	}
-	if info == nil || !info.Mode().IsRegular() {
-		return nil, errNotRegularFile
-	}
-	f, err := root.Open(filepath.FromSlash(rel))
-	if err != nil {
-		return nil, err
-	}
-	finfo, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	if !finfo.Mode().IsRegular() || !os.SameFile(info, finfo) {
-		_ = f.Close()
-		return nil, errNotRegularFile
-	}
-	return f, nil
-}
-
-func readCachedRegularFile(cacheRoot *os.Root, rel string) ([]byte, error) {
+func readCachedRegularFile(cacheRoot *schema.NoFollowDir, rel string) ([]byte, error) {
 	cleaned, err := schema.CleanRel(rel)
 	if err != nil {
 		return nil, os.ErrNotExist
 	}
-	f, err := openRegularNoFollow(cacheRoot, cleaned)
+	f, err := cacheRoot.OpenRegular(cleaned)
 	if err != nil {
-		if err == errNotRegularFile {
+		if errors.Is(err, schema.ErrNotRegularFile) {
 			return nil, os.ErrNotExist
 		}
 		return nil, err
@@ -361,8 +314,8 @@ func readCachedRegularFile(cacheRoot *os.Root, rel string) ([]byte, error) {
 	return io.ReadAll(f)
 }
 
-func copyFileBuffered(cacheRoot *os.Root, rel, dst string, buf []byte) error {
-	in, err := openRegularNoFollow(cacheRoot, rel)
+func copyFileBuffered(cacheRoot *schema.NoFollowDir, rel, dst string, buf []byte) error {
+	in, err := cacheRoot.OpenRegular(rel)
 	if err != nil {
 		return err
 	}
@@ -375,21 +328,9 @@ func copyFileBuffered(cacheRoot *os.Root, rel, dst string, buf []byte) error {
 	if err != nil {
 		return err
 	}
-	for {
-		n, rerr := in.Read(buf)
-		if n > 0 {
-			if _, werr := out.Write(buf[:n]); werr != nil {
-				_ = out.Close()
-				return werr
-			}
-		}
-		if rerr == io.EOF {
-			break
-		}
-		if rerr != nil {
-			_ = out.Close()
-			return rerr
-		}
+	if _, err := io.CopyBuffer(out, in, buf); err != nil {
+		_ = out.Close()
+		return err
 	}
 	return out.Close()
 }

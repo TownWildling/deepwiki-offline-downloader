@@ -61,10 +61,10 @@ func writeSnippets(
 		}
 	}
 
-	var cacheRoot *os.Root
+	var cacheRoot *schema.NoFollowDir
 	if hasCache {
 		var err error
-		cacheRoot, err = os.OpenRoot(cache.CacheDir)
+		cacheRoot, err = schema.OpenNoFollowDir(cache.CacheDir)
 		if err != nil {
 			return fmt.Errorf("model: open cache dir: %w", err)
 		}
