@@ -9,6 +9,7 @@ import (
 	"deepwiki-site/internal/highlight"
 
 	"github.com/yuin/goldmark/ast"
+	extast "github.com/yuin/goldmark/extension/ast"
 	"github.com/yuin/goldmark/renderer"
 	"github.com/yuin/goldmark/util"
 )
@@ -37,6 +38,19 @@ type fencedCodeRenderer struct {
 func (r *fencedCodeRenderer) RegisterFuncs(reg renderer.NodeRendererFuncRegisterer) {
 	reg.Register(ast.KindFencedCodeBlock, r.renderFencedCodeBlock)
 	reg.Register(kindCitation, r.renderCitation)
+	reg.Register(extast.KindTaskCheckBox, r.renderTaskCheckBox)
+}
+
+func (r *fencedCodeRenderer) renderTaskCheckBox(w util.BufWriter, _ []byte, node ast.Node, entering bool) (ast.WalkStatus, error) {
+	if !entering {
+		return ast.WalkContinue, nil
+	}
+	if node.(*extast.TaskCheckBox).IsChecked {
+		r.writeTrusted(w, `<input checked="" disabled="" type="checkbox"> `)
+	} else {
+		r.writeTrusted(w, `<input disabled="" type="checkbox"> `)
+	}
+	return ast.WalkContinue, nil
 }
 
 func (r *fencedCodeRenderer) writeTrusted(w util.BufWriter, fragment string) {

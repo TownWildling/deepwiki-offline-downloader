@@ -37,6 +37,7 @@ func newArticleRawHTMLPolicy() *bluemonday.Policy {
 	p.AllowAttrs("src", "alt", "title", "width", "height").OnElements("img")
 	p.AllowAttrs("start").OnElements("ol")
 	p.AllowAttrs("colspan", "rowspan", "align").OnElements("td", "th")
+	p.AllowStyles("text-align").MatchingEnum("left", "center", "right").OnElements("td", "th")
 	return p
 }
 
