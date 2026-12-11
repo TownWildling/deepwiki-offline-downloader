@@ -515,9 +515,34 @@ func writeMetadata(cacheDir string, meta CacheMetadata) error {
 		return fmt.Errorf("marshal cache metadata: %w", err)
 	}
 	data = append(data, '\n')
-	if err := os.WriteFile(filepath.Join(cacheDir, metadataFilename), data, 0o644); err != nil {
+
+	tmp, err := os.CreateTemp(cacheDir, metadataFilename+".tmp-*")
+	if err != nil {
 		return fmt.Errorf("write %s: %w", metadataFilename, err)
 	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write %s: %w", metadataFilename, err)
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write %s: %w", metadataFilename, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("write %s: %w", metadataFilename, err)
+	}
+	if err := os.Rename(tmpPath, filepath.Join(cacheDir, metadataFilename)); err != nil {
+		return fmt.Errorf("write %s: %w", metadataFilename, err)
+	}
+	cleanup = false
 	return nil
 }
 
