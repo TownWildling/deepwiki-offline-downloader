@@ -10,6 +10,8 @@ import (
 	"os"
 	"path"
 	"strings"
+
+	"deepwiki-site/internal/safefs"
 )
 
 const (
@@ -43,13 +45,13 @@ func loadFromDir(ctx context.Context, root string) (*Archive, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	dirRoot, err := OpenNoFollowDir(root)
+	dirRoot, err := safefs.OpenDir(root)
 	if err != nil {
 		return nil, fmt.Errorf("open archive dir %q: %w", root, err)
 	}
 	defer dirRoot.Close()
 
-	manifestBytes, err := dirRoot.readRegularFile("manifest.json")
+	manifestBytes, err := dirRoot.ReadRegularFile("manifest.json")
 	if err != nil {
 		return nil, fmt.Errorf("read manifest.json: %w", err)
 	}
@@ -58,11 +60,7 @@ func loadFromDir(ctx context.Context, root string) (*Archive, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		cleaned, err := CleanRel(rel)
-		if err != nil {
-			return nil, err
-		}
-		return dirRoot.readRegularFile(cleaned)
+		return dirRoot.ReadRegularFile(rel)
 	}
 
 	arch, err := assembleArchive(ctx, manifestBytes, readFile)
@@ -70,13 +68,19 @@ func loadFromDir(ctx context.Context, root string) (*Archive, error) {
 		return nil, err
 	}
 
-	// Load all files present under assets/ and diagrams/.
-	if err := dirRoot.walkSubtree(ctx, "assets", func(rel string, data []byte) {
+	// Load remaining files present under assets/ and diagrams/ without re-reading manifest entries.
+	if err := dirRoot.WalkRegularFiles(ctx, "assets", func(rel string) bool {
+		_, loaded := arch.Assets[rel]
+		return loaded
+	}, func(rel string, data []byte) {
 		arch.Assets[rel] = data
 	}); err != nil {
 		return nil, err
 	}
-	if err := dirRoot.walkSubtree(ctx, "diagrams", func(rel string, data []byte) {
+	if err := dirRoot.WalkRegularFiles(ctx, "diagrams", func(rel string) bool {
+		_, loaded := arch.Diagrams[rel]
+		return loaded
+	}, func(rel string, data []byte) {
 		arch.Diagrams[rel] = string(data)
 	}); err != nil {
 		return nil, err

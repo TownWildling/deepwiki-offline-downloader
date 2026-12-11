@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"deepwiki-site/internal/codecache"
+	"deepwiki-site/internal/safefs"
 	"deepwiki-site/internal/schema"
 )
 
@@ -74,7 +75,7 @@ func copyCachedCodeAndIndex(ctx context.Context, outDir string, cache *codecache
 		return 0, fmt.Errorf("model: create code dir: %w", err)
 	}
 
-	cacheRoot, err := schema.OpenNoFollowDir(cache.CacheDir)
+	cacheRoot, err := safefs.OpenDir(cache.CacheDir)
 	if err != nil {
 		return 0, fmt.Errorf("model: open cache dir: %w", err)
 	}
@@ -86,7 +87,7 @@ func copyCachedCodeAndIndex(ctx context.Context, outDir string, cache *codecache
 		bufPtr := copyBufPool.Get().(*[]byte)
 		defer copyBufPool.Put(bufPtr)
 		if err := copyFileBuffered(cacheRoot, job.cleaned, job.dst, *bufPtr); err != nil {
-			if errors.Is(err, schema.ErrNotRegularFile) {
+			if errors.Is(err, safefs.ErrNotRegularFile) {
 				return nil
 			}
 			return fmt.Errorf("model: copy cached file %q: %w", job.cleaned, err)
@@ -298,23 +299,15 @@ func writeSummaryCodeTree(b *strings.Builder, node *treeDirNode, depth int, mode
 	}
 }
 
-func readCachedRegularFile(cacheRoot *schema.NoFollowDir, rel string) ([]byte, error) {
-	cleaned, err := schema.CleanRel(rel)
-	if err != nil {
+func readCachedRegularFile(cacheRoot *safefs.Dir, rel string) ([]byte, error) {
+	data, err := cacheRoot.ReadRegularFile(rel)
+	if errors.Is(err, safefs.ErrNotRegularFile) {
 		return nil, os.ErrNotExist
 	}
-	f, err := cacheRoot.OpenRegular(cleaned)
-	if err != nil {
-		if errors.Is(err, schema.ErrNotRegularFile) {
-			return nil, os.ErrNotExist
-		}
-		return nil, err
-	}
-	defer f.Close()
-	return io.ReadAll(f)
+	return data, err
 }
 
-func copyFileBuffered(cacheRoot *schema.NoFollowDir, rel, dst string, buf []byte) error {
+func copyFileBuffered(cacheRoot *safefs.Dir, rel, dst string, buf []byte) error {
 	in, err := cacheRoot.OpenRegular(rel)
 	if err != nil {
 		return err

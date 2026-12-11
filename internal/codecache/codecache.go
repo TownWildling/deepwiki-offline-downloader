@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 
+	"deepwiki-site/internal/safefs"
 	"deepwiki-site/internal/schema"
 )
 
@@ -211,17 +212,13 @@ func canReuseCache(meta CacheMetadata, requestedMode Mode, commitHash string, ci
 	default:
 		return false
 	}
-	root, err := schema.OpenNoFollowDir(cacheDir)
+	root, err := safefs.OpenDir(cacheDir)
 	if err != nil {
 		return false
 	}
 	defer root.Close()
 	hasRegular := func(rel string) bool {
-		cleaned, err := schema.CleanRel(rel)
-		if err != nil {
-			return false
-		}
-		f, err := root.OpenRegular(cleaned)
+		f, err := root.OpenRegular(rel)
 		if err != nil {
 			return false
 		}

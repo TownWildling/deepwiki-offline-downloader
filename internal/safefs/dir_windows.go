@@ -1,6 +1,6 @@
 //go:build windows
 
-package schema
+package safefs
 
 import (
 	"errors"
@@ -9,7 +9,7 @@ import (
 	"syscall"
 )
 
-func openNoFollowRoot(root string) (*os.File, error) {
+func openRoot(root string) (*os.File, error) {
 	f, err := os.Open(root)
 	if err != nil {
 		return nil, err
@@ -26,7 +26,7 @@ func openNoFollowRoot(root string) (*os.File, error) {
 	return f, nil
 }
 
-func openNoFollow(parent *NoFollowDir, name string, kind openKind) (*os.File, error) {
+func openChild(parent *Dir, name string, kind openKind) (*os.File, error) {
 	fullPath := filepath.Join(parent.path, name)
 	p, err := syscall.UTF16PtrFromString(fullPath)
 	if err != nil {

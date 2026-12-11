@@ -13,6 +13,7 @@ import (
 
 	"deepwiki-site/internal/citation"
 	"deepwiki-site/internal/codecache"
+	"deepwiki-site/internal/safefs"
 	"deepwiki-site/internal/schema"
 )
 
@@ -61,10 +62,10 @@ func writeSnippets(
 		}
 	}
 
-	var cacheRoot *schema.NoFollowDir
+	var cacheRoot *safefs.Dir
 	if hasCache {
 		var err error
-		cacheRoot, err = schema.OpenNoFollowDir(cache.CacheDir)
+		cacheRoot, err = safefs.OpenDir(cache.CacheDir)
 		if err != nil {
 			return fmt.Errorf("model: open cache dir: %w", err)
 		}
