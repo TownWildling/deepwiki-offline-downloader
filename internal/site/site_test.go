@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"html"
 	"io/fs"
 	"os"
@@ -923,6 +924,407 @@ func TestBuildSanitizesArticleMarkdownHTML(t *testing.T) {
 	}
 }
 
+type jsTokKind int
+
+const (
+	jsTokIdent jsTokKind = iota
+	jsTokString
+	jsTokPunct
+	jsTokOther
+)
+
+type jsToken struct {
+	kind jsTokKind
+	text string
+}
+
+func isJSIdentStart(ch byte) bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' || ch == '$'
+}
+
+func isJSIdentPart(ch byte) bool {
+	return isJSIdentStart(ch) || (ch >= '0' && ch <= '9')
+}
+
+func jsKeywordBeforeRegex(ident string) bool {
+	switch ident {
+	case "return", "case", "throw", "in", "of", "typeof", "void", "delete", "new", "else", "do", "yield", "await":
+		return true
+	default:
+		return false
+	}
+}
+
+func skipJSQuoted(src string, i int) int {
+	quote := src[i]
+	i++
+	for i < len(src) {
+		if src[i] == '\\' {
+			i += 2
+			continue
+		}
+		if src[i] == quote {
+			return i + 1
+		}
+		i++
+	}
+	return len(src)
+}
+
+func skipJSRegex(src string, i int) int {
+	i++
+	inClass := false
+	for i < len(src) {
+		ch := src[i]
+		if ch == '\\' {
+			i += 2
+			continue
+		}
+		if ch == '\n' || ch == '\r' {
+			return i
+		}
+		if ch == '[' {
+			inClass = true
+		} else if ch == ']' {
+			inClass = false
+		} else if ch == '/' && !inClass {
+			i++
+			for i < len(src) && isJSIdentPart(src[i]) {
+				i++
+			}
+			return i
+		}
+		i++
+	}
+	return len(src)
+}
+
+func tokenizeJS(src string) []jsToken {
+	var tokens []jsToken
+	canRegex := true
+	for i := 0; i < len(src); {
+		ch := src[i]
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+			i++
+			continue
+		}
+		if ch == '\'' || ch == '"' || ch == '`' {
+			end := skipJSQuoted(src, i)
+			tokens = append(tokens, jsToken{kind: jsTokString, text: src[i:end]})
+			i = end
+			canRegex = false
+			continue
+		}
+		if ch == '/' && i+1 < len(src) {
+			if src[i+1] == '/' {
+				i += 2
+				for i < len(src) && src[i] != '\n' {
+					i++
+				}
+				continue
+			}
+			if src[i+1] == '*' {
+				i += 2
+				for i+1 < len(src) && !(src[i] == '*' && src[i+1] == '/') {
+					i++
+				}
+				if i+1 < len(src) {
+					i += 2
+				} else {
+					i = len(src)
+				}
+				continue
+			}
+			if canRegex {
+				end := skipJSRegex(src, i)
+				tokens = append(tokens, jsToken{kind: jsTokOther, text: src[i:end]})
+				i = end
+				canRegex = false
+				continue
+			}
+		}
+		if isJSIdentStart(ch) {
+			start := i
+			i++
+			for i < len(src) && isJSIdentPart(src[i]) {
+				i++
+			}
+			ident := src[start:i]
+			tokens = append(tokens, jsToken{kind: jsTokIdent, text: ident})
+			canRegex = jsKeywordBeforeRegex(ident)
+			continue
+		}
+		if ch >= '0' && ch <= '9' {
+			start := i
+			for i < len(src) && (isJSIdentPart(src[i]) || src[i] == '.') {
+				i++
+			}
+			tokens = append(tokens, jsToken{kind: jsTokOther, text: src[start:i]})
+			canRegex = false
+			continue
+		}
+		tokens = append(tokens, jsToken{kind: jsTokPunct, text: src[i : i+1]})
+		canRegex = ch != ')' && ch != ']' && ch != '}'
+		i++
+	}
+	return tokens
+}
+
+func jsTokenIsKey(tok jsToken, name string) bool {
+	if tok.kind == jsTokIdent && tok.text == name {
+		return true
+	}
+	return tok.kind == jsTokString && (tok.text == "'"+name+"'" || tok.text == `"`+name+`"`)
+}
+
+func jsTokenIsStringValue(tok jsToken, val string) bool {
+	return tok.kind == jsTokString && (tok.text == "'"+val+"'" || tok.text == `"`+val+`"`)
+}
+
+func checkMermaidStrictSecurityLevel(appJS string) error {
+	tokens := tokenizeJS(appJS)
+
+	for i := 0; i < len(tokens); i++ {
+		if !jsTokenIsKey(tokens[i], "securityLevel") {
+			continue
+		}
+		j := i + 1
+		if j < len(tokens) && tokens[j].text == "]" {
+			j++
+		}
+		if j+1 < len(tokens) && (tokens[j].text == ":" || tokens[j].text == "=") && jsTokenIsStringValue(tokens[j+1], "loose") {
+			return fmt.Errorf("generated app.js must not set Mermaid securityLevel to loose (found %s %s %s)", tokens[i].text, tokens[j].text, tokens[j+1].text)
+		}
+	}
+
+	var calls [][]jsToken
+	for i := 0; i+3 < len(tokens); i++ {
+		if tokens[i].kind != jsTokIdent || tokens[i].text != "mermaid" ||
+			tokens[i+1].text != "." ||
+			tokens[i+2].kind != jsTokIdent || tokens[i+2].text != "initialize" ||
+			tokens[i+3].text != "(" {
+			continue
+		}
+		depth := 1
+		j := i + 4
+		for j < len(tokens) && depth > 0 {
+			switch tokens[j].text {
+			case "(":
+				depth++
+			case ")":
+				depth--
+			}
+			j++
+		}
+		if depth != 0 {
+			return errors.New("unterminated mermaid.initialize(...) call")
+		}
+		calls = append(calls, tokens[i+4:j-1])
+		i = j - 1
+	}
+	if len(calls) != 1 {
+		return fmt.Errorf("generated app.js must contain exactly 1 mermaid.initialize(...) call, found %d", len(calls))
+	}
+
+	args := calls[0]
+	if len(args) < 2 || args[0].text != "{" || args[len(args)-1].text != "}" {
+		return errors.New("mermaid.initialize(...) must receive a single object literal")
+	}
+
+	var entries [][]jsToken
+	start := 1
+	depth := 0
+	for i := 1; i < len(args)-1; i++ {
+		switch args[i].text {
+		case "{", "(", "[":
+			depth++
+		case "}", ")", "]":
+			if depth == 0 {
+				return errors.New("mermaid.initialize(...) must receive a single object literal")
+			}
+			depth--
+		case ",":
+			if depth == 0 {
+				entries = append(entries, args[start:i])
+				start = i + 1
+			}
+		}
+	}
+	if depth != 0 {
+		return errors.New("mermaid.initialize(...) object literal has unbalanced delimiters")
+	}
+	entries = append(entries, args[start:len(args)-1])
+
+	foundStrict := false
+	for _, entry := range entries {
+		if len(entry) == 0 {
+			continue
+		}
+		if len(entry) == 1 {
+			if jsTokenIsKey(entry[0], "securityLevel") {
+				return errors.New("mermaid.initialize(...) securityLevel must be 'strict' or \"strict\"")
+			}
+			continue
+		}
+		keyTok := entry[0]
+		colonIdx := 1
+		if entry[0].text == "[" && len(entry) >= 4 && entry[2].text == "]" {
+			keyTok = entry[1]
+			colonIdx = 3
+		}
+		if !jsTokenIsKey(keyTok, "securityLevel") {
+			continue
+		}
+		if colonIdx >= len(entry) || entry[colonIdx].text != ":" {
+			return errors.New("mermaid.initialize(...) securityLevel must use a property value")
+		}
+		val := entry[colonIdx+1:]
+		if len(val) != 1 || !jsTokenIsStringValue(val[0], "strict") {
+			return errors.New("mermaid.initialize(...) securityLevel must be 'strict' or \"strict\"")
+		}
+		foundStrict = true
+	}
+	if !foundStrict {
+		return errors.New("mermaid.initialize(...) object must set securityLevel to 'strict' or \"strict\"")
+	}
+	return nil
+}
+
+func TestCheckMermaidStrictSecurityLevel(t *testing.T) {
+	cases := []struct {
+		name   string
+		src    string
+		wantOK bool
+	}{
+		{
+			name: "single-quoted strict",
+			src: `window.mermaid.initialize({
+				startOnLoad: false,
+				securityLevel: 'strict',
+				theme: isDark ? 'dark' : 'default'
+			});`,
+			wantOK: true,
+		},
+		{
+			name: "double-quoted strict",
+			src: `window.mermaid.initialize({
+				startOnLoad: false,
+				securityLevel: "strict",
+				theme: "dark"
+			});`,
+			wantOK: true,
+		},
+		{
+			name: "comment-like tokens inside strings before strict init",
+			src: `var s = '// /*';
+			window.mermaid.initialize({
+				startOnLoad: false,
+				securityLevel: 'strict'
+			});`,
+			wantOK: true,
+		},
+		{
+			name: "strict only in line comment",
+			src: `// securityLevel: 'strict'
+			window.mermaid.initialize({
+				startOnLoad: false,
+				theme: isDark ? 'dark' : 'default'
+			});`,
+			wantOK: false,
+		},
+		{
+			name: "strict only in block comment",
+			src: `window.mermaid.initialize({
+				/* securityLevel: 'strict', */
+				startOnLoad: false,
+				theme: isDark ? 'dark' : 'default'
+			});`,
+			wantOK: false,
+		},
+		{
+			name: "strict in line comment with double-quoted loose",
+			src: `// securityLevel: 'strict'
+			window.mermaid.initialize({
+				startOnLoad: false,
+				securityLevel: "loose",
+				theme: isDark ? 'dark' : 'default'
+			});`,
+			wantOK: false,
+		},
+		{
+			name: "double-quoted loose without spaces",
+			src: `window.mermaid.initialize({
+				startOnLoad: false,
+				securityLevel:"loose"
+			});`,
+			wantOK: false,
+		},
+		{
+			name: "single-quoted loose without spaces",
+			src: `window.mermaid.initialize({
+				startOnLoad: false,
+				securityLevel:'loose'
+			});`,
+			wantOK: false,
+		},
+		{
+			name: "duplicate securityLevel overriding strict with double-quoted loose",
+			src: `window.mermaid.initialize({
+				securityLevel: 'strict',
+				securityLevel: "loose"
+			});`,
+			wantOK: false,
+		},
+		{
+			name: "strict in unrelated object while init omits securityLevel",
+			src: `var other = { securityLevel: 'strict' };
+			window.mermaid.initialize({
+				startOnLoad: false
+			});`,
+			wantOK: false,
+		},
+		{
+			name: "second mermaid.initialize call",
+			src: `window.mermaid.initialize({ securityLevel: 'strict' });
+			window.mermaid.initialize({ startOnLoad: false });`,
+			wantOK: false,
+		},
+		{
+			name: "regex with single quote before double-quoted loose",
+			src: `var quoted = String(v).replace(/'/g, "'\\''");
+			window.mermaid.initialize({
+				startOnLoad: false,
+				securityLevel: "loose"
+			});`,
+			wantOK: false,
+		},
+		{
+			name: "double-quoted loose outside strict initialize",
+			src: `window.mermaid.initialize({ securityLevel: 'strict' });
+			var fallback = { securityLevel: "loose" };`,
+			wantOK: false,
+		},
+		{
+			name: "single-quoted loose outside strict initialize",
+			src: `window.mermaid.initialize({ securityLevel: 'strict' });
+			cfg.securityLevel = 'loose';`,
+			wantOK: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkMermaidStrictSecurityLevel(tc.src)
+			if tc.wantOK && err != nil {
+				t.Fatalf("checkMermaidStrictSecurityLevel() unexpected error: %v", err)
+			}
+			if !tc.wantOK && err == nil {
+				t.Fatalf("checkMermaidStrictSecurityLevel() succeeded, want error")
+			}
+		})
+	}
+}
+
 func TestBuildMermaidUsesStrictSecurityLevel(t *testing.T) {
 	outDir := t.TempDir()
 	if err := Build(context.Background(), Options{
@@ -933,11 +1335,8 @@ func TestBuildMermaidUsesStrictSecurityLevel(t *testing.T) {
 	}
 
 	appJS := readFileString(t, filepath.Join(outDir, "assets", "app.js"))
-	if !strings.Contains(appJS, "securityLevel: 'strict'") {
-		t.Errorf("generated app.js must initialize Mermaid with securityLevel: 'strict'")
-	}
-	if strings.Contains(appJS, "securityLevel: 'loose'") {
-		t.Errorf("generated app.js must not initialize Mermaid with securityLevel: 'loose'")
+	if err := checkMermaidStrictSecurityLevel(appJS); err != nil {
+		t.Error(err)
 	}
 
 	overviewHTML := readFileString(t, filepath.Join(outDir, "wiki", "1-overview", "index.html"))
