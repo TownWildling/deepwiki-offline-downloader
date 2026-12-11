@@ -267,6 +267,7 @@ func initTestRepoWithSymlink(t *testing.T, linkName, linkTarget string) (repoURL
 		t.Fatalf("mkdir repo: %v", err)
 	}
 	runTestGit(t, dir, "init")
+	runTestGit(t, dir, "config", "core.symlinks", "true")
 	runTestGit(t, dir, "config", "user.email", "test@example.com")
 	runTestGit(t, dir, "config", "user.name", "Test User")
 	runTestGit(t, dir, "config", "uploadpack.allowFilter", "true")
@@ -279,6 +280,10 @@ func initTestRepoWithSymlink(t *testing.T, linkName, linkTarget string) (repoURL
 	}
 
 	runTestGit(t, dir, "add", ".")
+	indexEntry := strings.TrimSpace(runTestGit(t, dir, "ls-files", "-s", "--", linkName))
+	if !strings.HasPrefix(indexEntry, "120000 ") {
+		t.Fatalf("git index entry for %s = %q, want mode 120000 symlink", linkName, indexEntry)
+	}
 	runTestGit(t, dir, "commit", "-m", "add symlink")
 	sha := strings.TrimSpace(runTestGit(t, dir, "rev-parse", "HEAD"))
 	return "file://" + filepath.ToSlash(dir), sha
@@ -319,6 +324,33 @@ func TestEnsureReplacesMetadataSymlinkWithoutFollowing(t *testing.T) {
 			}
 
 			repoURL, sha := initTestRepoWithSymlink(t, metadataFilename, outsideTarget)
+
+			gitBin, err := exec.LookPath("git")
+			if err != nil {
+				t.Fatalf("look up git: %v", err)
+			}
+			probeDir := filepath.Join(t.TempDir(), "probe")
+			probeOpts := Options{
+				GitHubURL:  repoURL,
+				CommitHash: sha,
+				Mode:       tc.mode,
+				CitedFiles: tc.citedFiles,
+			}
+			if err := cloneAndCheckout(context.Background(), gitBin, probeOpts, probeDir, normalizeCitedFiles(tc.citedFiles)); err != nil {
+				t.Fatalf("probe cloneAndCheckout(%s) error: %v", tc.mode, err)
+			}
+			probeMeta := filepath.Join(probeDir, metadataFilename)
+			probeInfo, err := os.Lstat(probeMeta)
+			if err != nil {
+				t.Fatalf("probe lstat %s: %v", probeMeta, err)
+			}
+			if probeInfo.Mode()&os.ModeSymlink == 0 {
+				t.Fatalf("checkout did not materialize %s as a symlink (mode = %v)", metadataFilename, probeInfo.Mode())
+			}
+			if gotTarget, err := os.Readlink(probeMeta); err != nil || gotTarget != outsideTarget {
+				t.Fatalf("probe readlink %s = %q (err=%v), want %q", metadataFilename, gotTarget, err, outsideTarget)
+			}
+
 			cacheRoot := t.TempDir()
 
 			res, err := Ensure(context.Background(), Options{

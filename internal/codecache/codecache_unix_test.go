@@ -136,3 +136,60 @@ func TestRunGitCancelKillsGrandchildAfterDirectChildExits(t *testing.T) {
 	}
 	t.Fatalf("grandchild process %d is still alive after cancel", childPID)
 }
+
+func TestWriteMetadataRespectsUmask(t *testing.T) {
+	cases := []struct {
+		name     string
+		umask    int
+		wantPerm os.FileMode
+	}{
+		{name: "restrictive 0077", umask: 0o077, wantPerm: 0o600},
+		{name: "group-read 0027", umask: 0o027, wantPerm: 0o640},
+		{name: "standard 0022", umask: 0o022, wantPerm: 0o644},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			outsideTarget := filepath.Join(t.TempDir(), "sentinel.txt")
+			const sentinel = "original outside content\n"
+			if err := os.WriteFile(outsideTarget, []byte(sentinel), 0o644); err != nil {
+				t.Fatalf("write outside target: %v", err)
+			}
+			metaPath := filepath.Join(dir, metadataFilename)
+			if err := os.Symlink(outsideTarget, metaPath); err != nil {
+				t.Skipf("symlinks unsupported in test environment: %v", err)
+			}
+
+			oldMask := syscall.Umask(tc.umask)
+			defer syscall.Umask(oldMask)
+
+			meta := CacheMetadata{
+				CommitHash: "abc123",
+				Mode:       ModeFull,
+				Complete:   true,
+			}
+			if err := writeMetadata(dir, meta); err != nil {
+				t.Fatalf("writeMetadata error: %v", err)
+			}
+
+			info, err := os.Lstat(metaPath)
+			if err != nil {
+				t.Fatalf("lstat %s: %v", metaPath, err)
+			}
+			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				t.Fatalf("%s mode = %v, want regular file", metadataFilename, info.Mode())
+			}
+			if got := info.Mode().Perm(); got != tc.wantPerm {
+				t.Fatalf("%s perm = %04o under umask %04o, want %04o", metadataFilename, got, tc.umask, tc.wantPerm)
+			}
+			gotOutside, err := os.ReadFile(outsideTarget)
+			if err != nil {
+				t.Fatalf("read outside target: %v", err)
+			}
+			if string(gotOutside) != sentinel {
+				t.Fatalf("outside target overwritten: got %q, want %q", string(gotOutside), sentinel)
+			}
+		})
+	}
+}
