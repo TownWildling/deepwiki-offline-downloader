@@ -465,14 +465,16 @@ func TestManifestValidateRepoAndCommitAlphabets(t *testing.T) {
 func TestCleanRelRejectsTrailingDotSpaceSegments(t *testing.T) {
 	invalid := []string{
 		"assets/.. /escape.txt",
+		"assets/..  /escape.txt",
 		"assets/.. ./escape.txt",
-		"assets/.../escape.txt",
+		"assets/.. ../escape.txt",
 		"assets/. /escape.txt",
+		"assets/.  /escape.txt",
+		"assets/. ./escape.txt",
 		"assets/.. .",
 		".. /escape.txt",
 		"assets\\.. \\escape.txt",
 		"diagrams/.. /1-overview-1.mmd",
-		"assets/   /escape.txt",
 	}
 	for _, raw := range invalid {
 		t.Run("reject_"+raw, func(t *testing.T) {
@@ -491,6 +493,9 @@ func TestCleanRelRejectsTrailingDotSpaceSegments(t *testing.T) {
 		{"assets/foo..bar/baz.png", "assets/foo..bar/baz.png"},
 		{"assets/.hidden", "assets/.hidden"},
 		{"assets/..hidden", "assets/..hidden"},
+		{"assets/.../escape.txt", "assets/.../escape.txt"},
+		{"assets/..../escape.txt", "assets/..../escape.txt"},
+		{"assets/   /escape.txt", "assets/   /escape.txt"},
 		{"diagrams/1-overview-1.mmd", "diagrams/1-overview-1.mmd"},
 	}
 	for _, tc := range valid {
