@@ -417,3 +417,144 @@ func TestOnDemandHighlightEndpoint(t *testing.T) {
 		t.Fatalf("missing X-DeepWiki-Highlight header on 404 response")
 	}
 }
+
+func TestServeHostHeaderAllowlistOnLoopback(t *testing.T) {
+	dir := t.TempDir()
+	writeFixtureFile(t, dir, "index.html", "home")
+	writeFixtureFile(t, dir, "code/main.go", "package main\n")
+
+	tmpLn, port := reservePort(t)
+	_ = tmpLn.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var out lockedBuffer
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- Serve(ctx, Options{
+			Dir:    dir,
+			Host:   "127.0.0.1",
+			Port:   port,
+			NoOpen: true,
+			Out:    &out,
+		})
+	}()
+
+	baseURL := waitForLine(t, &out)
+	client := &http.Client{Timeout: 2 * time.Second}
+
+	allowedHosts := []string{
+		fmt.Sprintf("127.0.0.1:%d", port),
+		"127.0.0.1",
+		fmt.Sprintf("localhost:%d", port),
+		"localhost",
+		"LOCALHOST",
+		fmt.Sprintf("[::1]:%d", port),
+		"[::1]",
+	}
+	for _, hostHeader := range allowedHosts {
+		t.Run("allow_"+hostHeader, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodGet, baseURL+"code/main.go", nil)
+			if err != nil {
+				t.Fatalf("new request: %v", err)
+			}
+			req.Host = hostHeader
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("do request: %v", err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || string(body) != "package main\n" {
+				t.Fatalf("Host %q -> (%d, %q), want (200, %q)", hostHeader, resp.StatusCode, string(body), "package main\n")
+			}
+		})
+	}
+
+	rejectedHosts := []string{
+		"rebind.example",
+		fmt.Sprintf("rebind.example:%d", port),
+		"localhost.rebind.example",
+		"127.0.0.1.rebind.example:8080",
+		"localhost:notaport",
+	}
+	for _, hostHeader := range rejectedHosts {
+		for _, reqPath := range []string{"code/main.go", "code-data/highlight?file=main.go"} {
+			t.Run("reject_"+hostHeader+"_"+reqPath, func(t *testing.T) {
+				req, err := http.NewRequest(http.MethodGet, baseURL+reqPath, nil)
+				if err != nil {
+					t.Fatalf("new request: %v", err)
+				}
+				req.Host = hostHeader
+				resp, err := client.Do(req)
+				if err != nil {
+					t.Fatalf("do request: %v", err)
+				}
+				body, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusMisdirectedRequest {
+					t.Fatalf("Host %q %s -> status %d (body %q), want 403 or 421", hostHeader, reqPath, resp.StatusCode, string(body))
+				}
+				if strings.Contains(string(body), "package main") {
+					t.Fatalf("Host %q %s leaked file body: %q", hostHeader, reqPath, string(body))
+				}
+			})
+		}
+	}
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("Serve returned error: %v", err)
+	}
+}
+
+func TestServeAllowsForeignHostOnNonLoopback(t *testing.T) {
+	dir := t.TempDir()
+	writeFixtureFile(t, dir, "index.html", "home")
+	writeFixtureFile(t, dir, "code/main.go", "package main\n")
+
+	ln, err := net.Listen("tcp", "0.0.0.0:0")
+	if err != nil {
+		t.Fatalf("reserve 0.0.0.0 port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var out lockedBuffer
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- Serve(ctx, Options{
+			Dir:    dir,
+			Host:   "0.0.0.0",
+			Port:   port,
+			NoOpen: true,
+			Out:    &out,
+		})
+	}()
+
+	_ = waitForLine(t, &out)
+	client := &http.Client{Timeout: 2 * time.Second}
+	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/code/main.go", port), nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Host = fmt.Sprintf("preview.example:%d", port)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("do request: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "package main\n" {
+		t.Fatalf("non-loopback Host %q -> (%d, %q), want (200, %q)", req.Host, resp.StatusCode, string(body), "package main\n")
+	}
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("Serve returned error: %v", err)
+	}
+}
