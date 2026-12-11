@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"html"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -714,6 +715,25 @@ func TestBuildPreservesEmbeddedAssetsOnArchiveCollision(t *testing.T) {
 		"assets/app.js",
 		"app.js",
 		"assets/App.js",
+		"App.js",
+		"assets/STYLE.CSS",
+		"assets/fonts/geist-variable.woff2",
+		"assets/app.js.",
+		"app.js.",
+		"assets/app.js. ",
+		"assets/style.css.",
+		"assets/fonts/Geist-Variable.woff2.",
+		"assets/fonts./Geist-Variable.woff2",
+		"assets/fonts /Geist-Variable.woff2",
+		"assets/app.j\u017f",
+		"app.j\u017f",
+		"assets/\u017ftyle.css",
+		"assets/mermaid.m\u0131n.js",
+		"assets/fonts/Ge\u0131st-Variable.woff2",
+		"assets/l\u0131censes/geist-LICENSE.txt",
+		"assets/app.js/extra",
+		"assets/licenses/geist-LICENSE.txt./extra",
+		"assets/licenses/mermaid-LICEN\u017fE.txt/extra",
 		"assets/mermaid.min.js",
 		"mermaid.min.js",
 		"assets/style.css",
@@ -729,6 +749,8 @@ func TestBuildPreservesEmbeddedAssetsOnArchiveCollision(t *testing.T) {
 		"assets/app-diagram.png": []byte("app-diagram-bytes"),
 		"assets/style-guide.png": []byte("style-guide-bytes"),
 		"assets/sub/app.js":      []byte("nested-app-marker"),
+		"assets/app.json":        []byte("{}"),
+		"assets/style.css.bak":   []byte("backup-style-marker"),
 	}
 	for p, data := range allowed {
 		arch.Assets[p] = data
@@ -765,6 +787,42 @@ func TestBuildPreservesEmbeddedAssetsOnArchiveCollision(t *testing.T) {
 		if string(got) != string(want) {
 			t.Errorf("embedded asset %s was overwritten by archive asset (got %d bytes, want %d bytes)", rel, len(got), len(want))
 		}
+	}
+
+	expectedFiles := make(map[string]struct{})
+	if err := fs.WalkDir(embeddedAssets, "assets", func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() {
+			expectedFiles[p] = struct{}{}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("walk embedded assets: %v", err)
+	}
+	for rel := range allowed {
+		expectedFiles[rel] = struct{}{}
+	}
+
+	if err := filepath.WalkDir(filepath.Join(outDir, "assets"), func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(outDir, path)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if _, ok := expectedFiles[rel]; !ok {
+			t.Errorf("unexpected asset written to output: %q", rel)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("walk output assets: %v", err)
 	}
 
 	for rel, want := range allowed {
