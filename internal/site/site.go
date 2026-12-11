@@ -394,6 +394,10 @@ func Build(ctx context.Context, opts Options) error {
 }
 
 func writeArchiveAssets(ctx context.Context, outDir string, assets map[string][]byte) error {
+	reserved, err := embeddedAssetSet()
+	if err != nil {
+		return fmt.Errorf("index embedded assets: %w", err)
+	}
 	for rawPath, data := range assets {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -402,12 +406,14 @@ func writeArchiveAssets(ctx context.Context, outDir string, assets map[string][]
 		if err != nil {
 			return fmt.Errorf("invalid asset path %q: %w", rawPath, err)
 		}
-		var dest string
-		if strings.HasPrefix(cleaned, "assets/") {
-			dest = filepath.Join(outDir, filepath.FromSlash(cleaned))
-		} else {
-			dest = filepath.Join(outDir, "assets", filepath.FromSlash(cleaned))
+		rel := cleaned
+		if !strings.HasPrefix(rel, "assets/") {
+			rel = "assets/" + rel
 		}
+		if isEmbeddedAssetCollision(rel, reserved) {
+			continue
+		}
+		dest := filepath.Join(outDir, filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 			return err
 		}
