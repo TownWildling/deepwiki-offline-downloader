@@ -107,6 +107,7 @@ func Wiki(ctx context.Context, opts WikiOptions) (*WikiResult, error) {
 		Cache:          cacheRes,
 		OutDir:         targetDir,
 		Refresh:        opts.Refresh,
+		SkipAssets:     true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("build model layer for %s: %w", archive.Manifest.Title, err)

@@ -57,15 +57,15 @@ func embeddedAssetSet() (map[string]struct{}, error) {
 }
 
 // isEmbeddedAssetCollision reports whether an output-relative slash path under
-// assets/ collides with an embedded asset file after Windows and APFS name
-// canonicalization, or nests beneath an embedded file.
+// assets/ collides with an embedded asset file or directory after Windows and
+// APFS name canonicalization, or nests beneath an embedded file.
 func isEmbeddedAssetCollision(rel string, reserved map[string]struct{}) bool {
 	canon := canonicalAssetPath(rel)
 	if _, ok := reserved[canon]; ok {
 		return true
 	}
 	for p := range reserved {
-		if strings.HasPrefix(canon, p+"/") {
+		if strings.HasPrefix(canon, p+"/") || strings.HasPrefix(p, canon+"/") {
 			return true
 		}
 	}

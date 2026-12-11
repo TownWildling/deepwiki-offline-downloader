@@ -335,7 +335,7 @@ func assembleArchive(ctx context.Context, manifestBytes []byte, readFile func(re
 			return nil, err
 		}
 		cleaned, err := CleanRel(asset.Path)
-		if err != nil {
+		if err != nil || !strings.HasPrefix(cleaned, "assets/") {
 			continue
 		}
 		if err := loadArchiveMap(ctx, arch.Assets, cleaned, "asset", func() ([]byte, error) {
@@ -350,7 +350,7 @@ func assembleArchive(ctx context.Context, manifestBytes []byte, readFile func(re
 			return nil, err
 		}
 		cleaned, err := CleanRel(diag.File)
-		if err != nil {
+		if err != nil || !strings.HasPrefix(cleaned, "diagrams/") {
 			continue
 		}
 		if err := loadArchiveMap(ctx, arch.Diagrams, cleaned, "diagram", func() ([]byte, error) {

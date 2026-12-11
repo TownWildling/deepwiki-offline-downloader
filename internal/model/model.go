@@ -23,6 +23,7 @@ type Options struct {
 	Cache          *codecache.Result
 	OutDir         string
 	Refresh        bool
+	SkipAssets     bool
 }
 
 // Summary reports counts and missing citations produced by Build.
@@ -152,8 +153,10 @@ func Build(ctx context.Context, opts Options) (*Summary, error) {
 		return nil, err
 	}
 
-	if err := copyAssets(ctx, outDir, opts.Archive.Assets); err != nil {
-		return nil, err
+	if !opts.SkipAssets {
+		if err := copyAssets(ctx, outDir, opts.Archive.Assets); err != nil {
+			return nil, err
+		}
 	}
 
 	if len(missingSet) > 0 {
@@ -253,7 +256,7 @@ func copyAssets(ctx context.Context, outDir string, assets map[string][]byte) er
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		cleaned, err := schema.CleanRel(rel)
+		cleaned, err := schema.CleanAssetRel(rel)
 		if err != nil {
 			return fmt.Errorf("model: invalid asset path %q: %w", rel, err)
 		}

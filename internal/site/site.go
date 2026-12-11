@@ -402,13 +402,9 @@ func writeArchiveAssets(ctx context.Context, outDir string, assets map[string][]
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		cleaned, err := schema.CleanRel(rawPath)
+		rel, err := schema.CleanAssetRel(rawPath)
 		if err != nil {
 			return fmt.Errorf("invalid asset path %q: %w", rawPath, err)
-		}
-		rel := cleaned
-		if !strings.HasPrefix(rel, "assets/") {
-			rel = "assets/" + rel
 		}
 		if isEmbeddedAssetCollision(rel, reserved) {
 			continue

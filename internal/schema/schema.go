@@ -260,6 +260,18 @@ func CleanRel(raw string) (string, error) {
 	return safefs.CleanRel(raw)
 }
 
+// CleanAssetRel normalizes an archive asset path and confines it under assets/.
+func CleanAssetRel(raw string) (string, error) {
+	cleaned, err := safefs.CleanRel(raw)
+	if err != nil {
+		return "", err
+	}
+	if !strings.HasPrefix(cleaned, "assets/") {
+		return "assets/" + cleaned, nil
+	}
+	return cleaned, nil
+}
+
 // ShellQuote wraps s in POSIX single quotes, escaping embedded single quotes.
 func ShellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"

@@ -813,3 +813,23 @@ func TestBuildRejectsDotSpaceAssetSegments(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildConfinesUnprefixedAssetsUnderAssetsDir(t *testing.T) {
+	outDir := t.TempDir()
+	arch := sampleArchive()
+	arch.Assets["llms.txt"] = []byte("UNPREFIXED_ASSET")
+
+	if _, err := Build(context.Background(), Options{
+		Archive: arch,
+		OutDir:  outDir,
+	}); err != nil {
+		t.Fatalf("Build() failed: %v", err)
+	}
+	llms := mustRead(t, filepath.Join(outDir, "llms.txt"))
+	if strings.Contains(llms, "UNPREFIXED_ASSET") {
+		t.Fatalf("unprefixed asset overwrote root llms.txt")
+	}
+	if got := mustRead(t, filepath.Join(outDir, "assets", "llms.txt")); got != "UNPREFIXED_ASSET" {
+		t.Fatalf("assets/llms.txt = %q, want UNPREFIXED_ASSET", got)
+	}
+}
