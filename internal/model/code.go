@@ -49,10 +49,14 @@ func copyCachedCodeAndIndex(ctx context.Context, outDir string, cache *codecache
 		sort.Strings(files)
 	}
 
-	if !refresh && codeCacheMarkerMatches(outDir, cache.CommitHash, mode, len(files)) {
-		return len(files), nil
+	if !refresh {
+		if copied, ok := codeCacheMarkerMatches(outDir, cache.CommitHash, mode, len(files)); ok {
+			return copied, nil
+		}
 	}
-	_ = os.Remove(filepath.Join(outDir, "code", codeCacheMarkerName))
+	if err := os.RemoveAll(filepath.Join(outDir, "code")); err != nil {
+		return 0, fmt.Errorf("model: clean code dir: %w", err)
+	}
 
 	type copyJob struct {
 		cleaned string
@@ -143,9 +147,11 @@ func copyCachedCodeAndIndex(ctx context.Context, outDir string, cache *codecache
 
 	if cache.CommitHash != "" {
 		if err := writeCacheMarker(filepath.Join(outDir, "code", codeCacheMarkerName), codeCacheMarker{
-			CommitHash: cache.CommitHash,
-			Mode:       string(mode),
-			FileCount:  len(copiedJobs),
+			Version:     cacheMarkerVersion,
+			CommitHash:  cache.CommitHash,
+			Mode:        string(mode),
+			FileCount:   len(files),
+			CopiedCount: len(copiedJobs),
 		}); err != nil {
 			return 0, fmt.Errorf("model: write code cache marker: %w", err)
 		}
@@ -298,24 +304,45 @@ func writeSummaryCodeTree(b *strings.Builder, node *treeDirNode, depth int, mode
 	}
 }
 
-func hasSymlinkComponent(root *os.Root, rel string) bool {
+func openRegularNoFollow(root *os.Root, rel string) (*os.File, error) {
 	parts := strings.Split(rel, "/")
 	cur := ""
-	for _, part := range parts {
-		if cur == "" {
+	var info os.FileInfo
+	for i, part := range parts {
+		if i == 0 {
 			cur = part
 		} else {
 			cur = cur + "/" + part
 		}
-		info, err := root.Lstat(filepath.FromSlash(cur))
+		var err error
+		info, err = root.Lstat(filepath.FromSlash(cur))
 		if err != nil {
-			return false
+			return nil, err
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			return true
+			return nil, errNotRegularFile
+		}
+		if i < len(parts)-1 && !info.IsDir() {
+			return nil, errNotRegularFile
 		}
 	}
-	return false
+	if info == nil || !info.Mode().IsRegular() {
+		return nil, errNotRegularFile
+	}
+	f, err := root.Open(filepath.FromSlash(rel))
+	if err != nil {
+		return nil, err
+	}
+	finfo, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !finfo.Mode().IsRegular() || !os.SameFile(info, finfo) {
+		_ = f.Close()
+		return nil, errNotRegularFile
+	}
+	return f, nil
 }
 
 func readCachedRegularFile(cacheRoot *os.Root, rel string) ([]byte, error) {

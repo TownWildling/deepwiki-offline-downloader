@@ -174,6 +174,7 @@ func Build(ctx context.Context, opts Options) (*Summary, error) {
 			missingCited = opts.Cache.MissingCited
 		}
 		if err := writeCacheMarker(filepath.Join(outDir, modelCacheMarkerName), modelCacheMarker{
+			Version:            cacheMarkerVersion,
 			ArchiveFingerprint: archiveFP,
 			CommitHash:         manifest.CommitHash,
 			CacheMode:          string(cacheMode),

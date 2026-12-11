@@ -12,9 +12,11 @@ import (
 const (
 	codeCacheMarkerName  = ".dw-code-cache.json"
 	modelCacheMarkerName = ".dw-model-cache.json"
+	cacheMarkerVersion   = 2
 )
 
 type modelCacheMarker struct {
+	Version            int      `json:"version"`
 	ArchiveFingerprint string   `json:"archive_fingerprint"`
 	CommitHash         string   `json:"commit_hash"`
 	CacheMode          string   `json:"cache_mode"`
@@ -24,9 +26,11 @@ type modelCacheMarker struct {
 }
 
 type codeCacheMarker struct {
-	CommitHash string `json:"commit_hash"`
-	Mode       string `json:"mode"`
-	FileCount  int    `json:"file_count"`
+	Version     int    `json:"version"`
+	CommitHash  string `json:"commit_hash"`
+	Mode        string `json:"mode"`
+	FileCount   int    `json:"file_count"`
+	CopiedCount int    `json:"copied_count"`
 }
 
 func writeCacheMarker(dst string, v any) error {
@@ -62,7 +66,7 @@ func loadMatchingModelCache(outDir, archiveFP, commitHash string, mode codecache
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return nil, false
 	}
-	if m.ArchiveFingerprint != archiveFP || m.CommitHash != commitHash || m.CacheMode != string(mode) {
+	if m.Version != cacheMarkerVersion || m.ArchiveFingerprint != archiveFP || m.CommitHash != commitHash || m.CacheMode != string(mode) {
 		return nil, false
 	}
 	if m.CachedFileCount != expectedCodeFileCount(cache, mode) {
@@ -81,34 +85,39 @@ func loadMatchingModelCache(outDir, archiveFP, commitHash string, mode codecache
 	if _, err := os.Stat(filepath.Join(outDir, "llms-full.txt")); err != nil {
 		return nil, false
 	}
-	if hasCache && !codeCacheMarkerMatches(outDir, cache.CommitHash, mode, expectedCodeFileCount(cache, mode)) {
-		return nil, false
+	if hasCache {
+		if _, ok := codeCacheMarkerMatches(outDir, cache.CommitHash, mode, expectedCodeFileCount(cache, mode)); !ok {
+			return nil, false
+		}
 	}
 	sum := m.Summary
 	return &sum, true
 }
 
-func codeCacheMarkerMatches(outDir, commitHash string, mode codecache.Mode, fileCount int) bool {
+func codeCacheMarkerMatches(outDir, commitHash string, mode codecache.Mode, fileCount int) (int, bool) {
 	if commitHash == "" {
-		return false
+		return 0, false
 	}
 	for _, name := range []string{"code-index.txt", "code-tree.txt"} {
 		if _, err := os.Stat(filepath.Join(outDir, name)); err != nil {
-			return false
+			return 0, false
 		}
 	}
 	if mode == codecache.ModeFull {
 		if _, err := os.Stat(filepath.Join(outDir, "cited-files.txt")); err != nil {
-			return false
+			return 0, false
 		}
 	}
 	raw, err := os.ReadFile(filepath.Join(outDir, "code", codeCacheMarkerName))
 	if err != nil {
-		return false
+		return 0, false
 	}
 	var m codeCacheMarker
 	if err := json.Unmarshal(raw, &m); err != nil {
-		return false
+		return 0, false
 	}
-	return m.CommitHash == commitHash && m.Mode == string(mode) && m.FileCount == fileCount
+	if m.Version != cacheMarkerVersion || m.CommitHash != commitHash || m.Mode != string(mode) || m.FileCount != fileCount {
+		return 0, false
+	}
+	return m.CopiedCount, true
 }

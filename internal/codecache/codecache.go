@@ -196,27 +196,67 @@ func canReuseCache(meta CacheMetadata, requestedMode Mode, commitHash string, ci
 	if !meta.Complete || meta.CommitHash != commitHash {
 		return false
 	}
+	var checkCited bool
 	switch requestedMode {
 	case ModeFull:
-		return meta.Mode == ModeFull
-	case ModeCited:
-		if meta.Mode == ModeFull {
-			return true
-		}
-		if meta.Mode != ModeCited {
+		if meta.Mode != ModeFull {
 			return false
 		}
-		// Reuse cited cache only when every requested cited file is present.
-		for _, f := range citedFiles {
-			info, err := os.Lstat(filepath.Join(cacheDir, filepath.FromSlash(f)))
-			if err != nil || !info.Mode().IsRegular() {
-				return false
-			}
+	case ModeCited:
+		if meta.Mode == ModeCited {
+			checkCited = true
+		} else if meta.Mode != ModeFull {
+			return false
 		}
-		return true
 	default:
 		return false
 	}
+	root, err := os.OpenRoot(cacheDir)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	for _, f := range meta.AllFiles {
+		if !isRegularInRoot(root, f) {
+			return false
+		}
+	}
+	if checkCited {
+		for _, f := range citedFiles {
+			if !isRegularInRoot(root, f) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isRegularInRoot(root *os.Root, rel string) bool {
+	cleaned, err := schema.CleanRel(rel)
+	if err != nil {
+		return false
+	}
+	parts := strings.Split(cleaned, "/")
+	cur := ""
+	var info os.FileInfo
+	for i, part := range parts {
+		if i == 0 {
+			cur = part
+		} else {
+			cur = cur + "/" + part
+		}
+		info, err = root.Lstat(filepath.FromSlash(cur))
+		if err != nil {
+			return false
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return false
+		}
+		if i < len(parts)-1 && !info.IsDir() {
+			return false
+		}
+	}
+	return info != nil && info.Mode().IsRegular()
 }
 
 func cloneAndCheckout(ctx context.Context, gitBin string, opts Options, cacheDir string, citedFiles []string) error {
