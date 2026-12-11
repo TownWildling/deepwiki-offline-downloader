@@ -5,6 +5,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"deepwiki-site/internal/schema"
 )
 
 // Kind distinguishes line-range citations from file-level citations.
@@ -900,13 +902,13 @@ func parseBareBracket(line string, start int) (inner string, end int, ok bool) {
 
 func parseInlineTextCitation(raw, text string, allowFileOnly bool) []Citation {
 	s := strings.TrimSpace(text)
-	if s == "" || isExcludedHref(s) || strings.ContainsAny(s, " \t\r\n[]()") {
+	if s == "" || strings.ContainsAny(s, " \t\r\n[]()") {
 		return nil
 	}
 	if colonIdx := strings.LastIndexByte(s, ':'); colonIdx > 0 {
 		pathPart := s[:colonIdx]
 		rangePart := s[colonIdx+1:]
-		if strings.ContainsRune(pathPart, ':') {
+		if isExcludedHref(pathPart) || strings.ContainsRune(pathPart, ':') {
 			return nil
 		}
 		if ranges, ok := parseLineRanges(rangePart); ok {
@@ -933,7 +935,7 @@ func parseInlineTextCitation(raw, text string, allowFileOnly bool) []Citation {
 		}
 		return nil
 	}
-	if !allowFileOnly {
+	if !allowFileOnly || isExcludedHref(s) {
 		return nil
 	}
 	cleaned, ok := normalizeRepoPath(s)
@@ -1102,7 +1104,7 @@ func parseLinkCitation(raw, label, href, contextFile string) []Citation {
 }
 
 func parseEmptyHrefCitation(raw, label, contextFile string) []Citation {
-	if label == "" || isExcludedHref(label) {
+	if label == "" {
 		return nil
 	}
 
@@ -1110,27 +1112,29 @@ func parseEmptyHrefCitation(raw, label, contextFile string) []Citation {
 	if colonIdx := strings.LastIndexByte(label, ':'); colonIdx > 0 {
 		pathPart := label[:colonIdx]
 		rangePart := label[colonIdx+1:]
-		if ranges, ok := parseLineRanges(rangePart); ok {
-			cleaned, ok := normalizeRepoPath(pathPart)
-			if !ok {
-				return nil
-			}
-			out := make([]Citation, 0, len(ranges))
-			for _, r := range ranges {
-				itemLabel := cleaned + ":" + strconv.Itoa(r.start)
-				if r.end != r.start {
-					itemLabel += "-" + strconv.Itoa(r.end)
+		if !isExcludedHref(pathPart) {
+			if ranges, ok := parseLineRanges(rangePart); ok {
+				cleaned, ok := normalizeRepoPath(pathPart)
+				if !ok {
+					return nil
 				}
-				out = append(out, Citation{
-					Raw:       raw,
-					Label:     itemLabel,
-					Path:      cleaned,
-					StartLine: r.start,
-					EndLine:   r.end,
-					Kind:      KindRange,
-				})
+				out := make([]Citation, 0, len(ranges))
+				for _, r := range ranges {
+					itemLabel := cleaned + ":" + strconv.Itoa(r.start)
+					if r.end != r.start {
+						itemLabel += "-" + strconv.Itoa(r.end)
+					}
+					out = append(out, Citation{
+						Raw:       raw,
+						Label:     itemLabel,
+						Path:      cleaned,
+						StartLine: r.start,
+						EndLine:   r.end,
+						Kind:      KindRange,
+					})
+				}
+				return out
 			}
-			return out
 		}
 	}
 
@@ -1154,6 +1158,10 @@ func parseEmptyHrefCitation(raw, label, contextFile string) []Citation {
 			}
 			return out
 		}
+	}
+
+	if isExcludedHref(label) {
+		return nil
 	}
 
 	// File-level empty-href citation: [path/to/file.dart]()
@@ -1230,26 +1238,15 @@ func parseLineAnchor(frag string) (int, int, bool) {
 }
 
 func isExcludedHref(href string) bool {
-	lower := strings.ToLower(strings.TrimSpace(href))
-	if strings.HasPrefix(lower, "http://") ||
-		strings.HasPrefix(lower, "https://") ||
-		strings.HasPrefix(lower, "mailto:") ||
-		strings.HasPrefix(lower, "ftp://") ||
-		strings.HasPrefix(lower, "tel:") ||
-		strings.HasPrefix(lower, "javascript:") ||
-		strings.HasPrefix(lower, "vbscript:") ||
-		strings.HasPrefix(lower, "data:") ||
-		strings.HasPrefix(lower, "file:") ||
-		strings.HasPrefix(lower, "//") {
+	trimmed := strings.TrimSpace(href)
+	if trimmed == "" ||
+		strings.HasPrefix(trimmed, "//") ||
+		strings.HasPrefix(trimmed, "#") ||
+		strings.HasPrefix(trimmed, "../") {
 		return true
 	}
-	if strings.HasPrefix(href, "#") {
-		return true
-	}
-	if strings.HasPrefix(href, "../assets/") || strings.HasPrefix(href, "../") {
-		return true
-	}
-	return false
+	_, hasScheme := schema.URLScheme(trimmed)
+	return hasScheme
 }
 
 func normalizeRepoPath(raw string) (string, bool) {

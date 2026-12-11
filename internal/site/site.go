@@ -580,7 +580,7 @@ func renderArticleMarkdown(md string, spans []citation.Span, basePath string, id
 			} else if strings.HasPrefix(dest, basePath+"/wiki/") {
 				v.SetAttributeString("class", []byte("dw-article-link"))
 			}
-			if !isSafeArticleURL(string(v.Destination)) {
+			if !schema.IsSafeArticleURL(string(v.Destination)) {
 				v.Destination = nil
 			}
 		case *ast.Image:
@@ -588,7 +588,7 @@ func renderArticleMarkdown(md string, spans []citation.Span, basePath string, id
 			if strings.HasPrefix(dest, "../assets/") {
 				v.Destination = []byte(basePath + "/assets/" + strings.TrimPrefix(dest, "../assets/"))
 			}
-			if !isSafeArticleURL(string(v.Destination)) {
+			if !schema.IsSafeArticleURL(string(v.Destination)) {
 				v.Destination = nil
 			}
 		case *ast.FencedCodeBlock:

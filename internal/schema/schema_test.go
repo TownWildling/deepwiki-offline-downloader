@@ -1068,3 +1068,38 @@ func TestNoFollowDirRejectsSymlinksOnOpen(t *testing.T) {
 		}
 	})
 }
+
+func TestURLSchemeAndIsSafeArticleURL(t *testing.T) {
+	cases := []struct {
+		raw        string
+		wantScheme string
+		wantHas    bool
+		wantSafe   bool
+	}{
+		{"https://example.com/docs", "https", true, true},
+		{"HTTP://example.com", "http", true, true},
+		{"mailto:user@example.com", "mailto", true, true},
+		{"../assets/arch.png", "", false, true},
+		{"lib/main.go#L10", "", false, true},
+		{"#section", "", false, true},
+		{"?query=a:b", "", false, true},
+		{"javascript:void(0)", "javascript", true, false},
+		{"java\nscript:alert(1)", "javascript", true, false},
+		{"java\tscript:alert(1)", "javascript", true, false},
+		{"java&#x0a;script:alert(1)", "javascript", true, false},
+		{"vbscript:msgbox(1)", "vbscript", true, false},
+		{"data:text/html,<script>", "data", true, false},
+		{"file:///etc/passwd", "file", true, false},
+		{"", "", false, false},
+		{"   \t\n ", "", false, false},
+	}
+	for _, tc := range cases {
+		scheme, has := URLScheme(tc.raw)
+		if scheme != tc.wantScheme || has != tc.wantHas {
+			t.Errorf("URLScheme(%q) = (%q, %v), want (%q, %v)", tc.raw, scheme, has, tc.wantScheme, tc.wantHas)
+		}
+		if got := IsSafeArticleURL(tc.raw); got != tc.wantSafe {
+			t.Errorf("IsSafeArticleURL(%q) = %v, want %v", tc.raw, got, tc.wantSafe)
+		}
+	}
+}

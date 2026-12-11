@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"deepwiki-site/internal/highlight"
+	"deepwiki-site/internal/schema"
 
 	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/renderer"
@@ -79,7 +80,7 @@ func (r *fencedCodeRenderer) renderAutoLink(w util.BufWriter, source []byte, nod
 	n := node.(*ast.AutoLink)
 	rawURL := n.URL(source)
 	label := n.Label(source)
-	if n.AutoLinkType != ast.AutoLinkEmail && !isSafeArticleURL(string(rawURL)) {
+	if n.AutoLinkType != ast.AutoLinkEmail && !schema.IsSafeArticleURL(string(rawURL)) {
 		_, _ = w.Write(util.EscapeHTML(label))
 		return ast.WalkContinue, nil
 	}

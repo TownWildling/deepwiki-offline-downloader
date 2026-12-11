@@ -3,6 +3,8 @@ package site
 import (
 	"html"
 	"strings"
+
+	"deepwiki-site/internal/schema"
 )
 
 type rawAttrRule int
@@ -81,31 +83,6 @@ var dropBodyRawTags = map[string]bool{
 	"xmp":      true,
 	"svg":      true,
 	"math":     true,
-}
-
-// isSafeArticleURL reports whether raw is a relative URL or uses http, https, or mailto.
-func isSafeArticleURL(raw string) bool {
-	decoded := trimControlAndSpace(html.UnescapeString(raw))
-	if decoded == "" {
-		return false
-	}
-	var scheme strings.Builder
-	for i := 0; i < len(decoded); i++ {
-		c := decoded[i]
-		if c <= 0x1f || c == 0x7f {
-			continue
-		}
-		switch c {
-		case ':':
-			s := strings.ToLower(scheme.String())
-			return s == "http" || s == "https" || s == "mailto"
-		case '/', '?', '#':
-			return true
-		default:
-			scheme.WriteByte(c)
-		}
-	}
-	return true
 }
 
 func trimControlAndSpace(s string) string {
@@ -330,7 +307,7 @@ func writeSanitizedAttrs(out *strings.Builder, region string, allowed map[string
 			out.WriteString(html.EscapeString(decoded))
 			out.WriteByte('"')
 		case rawAttrURL:
-			if !isSafeArticleURL(val) {
+			if !schema.IsSafeArticleURL(val) {
 				continue
 			}
 			decoded := trimControlAndSpace(html.UnescapeString(val))

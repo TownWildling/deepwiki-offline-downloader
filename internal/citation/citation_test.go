@@ -392,4 +392,22 @@ func TestCitationEdgeCasesRegression(t *testing.T) {
 			t.Fatalf("expected no citations, got: %+v", got)
 		}
 	})
+
+	t.Run("scheme URLs including control-char obfuscation are excluded from citations", func(t *testing.T) {
+		md := strings.Join([]string{
+			"[js](javascript:alert(1))",
+			"[obf](java\tscript:alert(1))",
+			"[ent](java&#x0a;script:alert(1))",
+			"[vbs](vbscript:msgbox(1))",
+			"[data](data:text/html,hi)",
+			"[file](file:///etc/passwd)",
+			"[blob](blob:https://example.com/id)",
+			"[custom](custom+scheme:path/file.go)",
+			"[javascript:alert(1)]()",
+		}, " ") + "\n"
+		got := ParseMarkdown(md)
+		if len(got) != 0 {
+			t.Fatalf("expected no citations for scheme URLs, got: %+v", got)
+		}
+	})
 }
