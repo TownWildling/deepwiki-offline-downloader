@@ -2,6 +2,7 @@ package schema
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -565,4 +566,18 @@ func TestLoadArchiveSkipsDotSpaceAssetAndDiagramSegments(t *testing.T) {
 			t.Fatalf("dir archive dropped legitimate asset assets/foo..bar")
 		}
 	})
+}
+
+func TestLoadArchiveRejectsOversizedZipEntry(t *testing.T) {
+	m := sampleManifest()
+	files := sampleArchiveFiles(t, m)
+	files["articles/1-overview.md"] = bytes.Repeat([]byte("a"), 32<<20+1)
+
+	zipPath := filepath.Join(t.TempDir(), "oversized.zip")
+	writeZipArchive(t, zipPath, "", files)
+
+	_, err := LoadArchive(context.Background(), zipPath)
+	if err == nil {
+		t.Fatalf("LoadArchive(oversized zip) = nil error, want uncompressed size limit error")
+	}
 }
