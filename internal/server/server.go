@@ -277,44 +277,29 @@ func isAllowedLoopbackHost(hostHeader, allowedName string) bool {
 	}
 
 	host := hostHeader
-	bracketed := false
+	bracketed := strings.HasPrefix(hostHeader, "[")
 	if h, port, err := net.SplitHostPort(hostHeader); err == nil {
-		if !isValidPort(port) {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
 			return false
 		}
 		host = h
-		bracketed = strings.HasPrefix(hostHeader, "[")
-	} else if strings.HasPrefix(hostHeader, "[") && strings.HasSuffix(hostHeader, "]") {
-		host = hostHeader[1 : len(hostHeader)-1]
-		bracketed = true
+	} else if bracketed {
+		var ok bool
+		if host, ok = strings.CutSuffix(hostHeader[1:], "]"); !ok {
+			return false
+		}
 	} else if strings.ContainsAny(hostHeader, ":[]") {
 		return false
 	}
 
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.IsLoopback() && !addr.Is4In6() && addr.Is6() == bracketed
+	}
 	if bracketed {
-		addr, err := netip.ParseAddr(host)
-		return err == nil && addr.Is6() && !addr.Is4In6() && addr.IsLoopback()
-	}
-
-	lower := strings.ToLower(host)
-	if lower == "localhost" || (allowedName != "" && lower == allowedName) {
-		return true
-	}
-	addr, err := netip.ParseAddr(host)
-	return err == nil && addr.Is4() && addr.IsLoopback()
-}
-
-func isValidPort(port string) bool {
-	if port == "" {
 		return false
 	}
-	for i := 0; i < len(port); i++ {
-		if port[i] < '0' || port[i] > '9' {
-			return false
-		}
-	}
-	n, err := strconv.Atoi(port)
-	return err == nil && n >= 1 && n <= maxPortNumber
+	lower := strings.ToLower(host)
+	return lower == "localhost" || (allowedName != "" && lower == allowedName)
 }
 
 func waitForReady(ctx context.Context, probeURL string, serveErr <-chan error) error {

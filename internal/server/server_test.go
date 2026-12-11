@@ -475,6 +475,54 @@ func findLoopbackAlias() string {
 	return ""
 }
 
+func TestIsAllowedLoopbackHost(t *testing.T) {
+	cases := []struct {
+		host        string
+		allowedName string
+		want        bool
+	}{
+		{"127.0.0.1:8080", "", true},
+		{"127.0.0.1", "", true},
+		{"127.0.0.2:8080", "", true},
+		{"localhost:8080", "", true},
+		{"localhost", "", true},
+		{"LOCALHOST", "", true},
+		{"[::1]:8080", "", true},
+		{"[::1]", "", true},
+		{"[0:0:0:0:0:0:0:1]:8080", "", true},
+		{"[0:0:0:0:0:0:0:1]", "", true},
+		{"[::0:1]:8080", "", true},
+		{"[0000:0000:0000:0000:0000:0000:0000:0001]:8080", "", true},
+		{"[::1%lo]:8080", "", true},
+		{"[::1%lo]", "", true},
+		{"ip6-localhost:8080", "ip6-localhost", true},
+		{"IP6-LOCALHOST", "ip6-localhost", true},
+		{"", "", false},
+		{"rebind.example", "", false},
+		{"rebind.example:8080", "", false},
+		{"localhost.rebind.example", "", false},
+		{"127.0.0.1.rebind.example:8080", "", false},
+		{"localhost:notaport", "", false},
+		{"localhost:0", "", false},
+		{"localhost:+80", "", false},
+		{"localhost:65536", "", false},
+		{"[127.0.0.1]:8080", "", false},
+		{"[localhost]:8080", "", false},
+		{"[::1].", "", false},
+		{"::1", "", false},
+		{"[::1%]:8080", "", false},
+		{"[::ffff:127.0.0.1]:8080", "", false},
+		{"[fe80::1]:8080", "", false},
+		{"192.0.2.1:8080", "", false},
+		{"ip6-localhost:8080", "", false},
+	}
+	for _, tc := range cases {
+		if got := isAllowedLoopbackHost(tc.host, tc.allowedName); got != tc.want {
+			t.Errorf("isAllowedLoopbackHost(%q, %q) = %v, want %v", tc.host, tc.allowedName, got, tc.want)
+		}
+	}
+}
+
 func TestServeHostHeaderAllowlistOnLoopback(t *testing.T) {
 	dir := t.TempDir()
 	writeFixtureFile(t, dir, "index.html", "home")
@@ -503,18 +551,8 @@ func TestServeHostHeaderAllowlistOnLoopback(t *testing.T) {
 
 	allowedHosts := []string{
 		fmt.Sprintf("127.0.0.1:%d", port),
-		"127.0.0.1",
-		fmt.Sprintf("localhost:%d", port),
 		"localhost",
-		"LOCALHOST",
-		fmt.Sprintf("[::1]:%d", port),
-		"[::1]",
 		fmt.Sprintf("[0:0:0:0:0:0:0:1]:%d", port),
-		"[0:0:0:0:0:0:0:1]",
-		fmt.Sprintf("[::0:1]:%d", port),
-		fmt.Sprintf("[0000:0000:0000:0000:0000:0000:0000:0001]:%d", port),
-		fmt.Sprintf("[::1%%lo]:%d", port),
-		"[::1%lo]",
 	}
 	for _, hostHeader := range allowedHosts {
 		t.Run("allow_"+hostHeader, func(t *testing.T) {
@@ -528,16 +566,6 @@ func TestServeHostHeaderAllowlistOnLoopback(t *testing.T) {
 	rejectedHosts := []string{
 		"rebind.example",
 		fmt.Sprintf("rebind.example:%d", port),
-		"localhost.rebind.example",
-		"127.0.0.1.rebind.example:8080",
-		"localhost:notaport",
-		"[127.0.0.1]:8080",
-		"[localhost]:8080",
-		"[::1].",
-		"[::1%]:8080",
-		"[::ffff:127.0.0.1]:8080",
-		"[fe80::1]:8080",
-		"192.0.2.1:8080",
 	}
 	for _, hostHeader := range rejectedHosts {
 		for _, reqPath := range []string{"code/main.go", "code-data/highlight?file=main.go"} {
