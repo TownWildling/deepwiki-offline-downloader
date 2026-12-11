@@ -44,9 +44,13 @@ type Options struct {
 	Refresh        bool
 }
 
-const siteCacheMarkerName = ".dw-site-cache.json"
+const (
+	siteCacheMarkerName    = ".dw-site-cache.json"
+	siteCacheMarkerVersion = 2
+)
 
 type siteCacheMarker struct {
+	Version            int    `json:"version"`
 	ArchiveFingerprint string `json:"archive_fingerprint"`
 	CommitHash         string `json:"commit_hash"`
 	CacheMode          string `json:"cache_mode"`
@@ -138,6 +142,7 @@ func Build(ctx context.Context, opts Options) error {
 		missingCited = opts.Cache.MissingCited
 	}
 	marker := siteCacheMarker{
+		Version:            siteCacheMarkerVersion,
 		ArchiveFingerprint: opts.Archive.Fingerprint(),
 		CommitHash:         manifest.CommitHash,
 		CacheMode:          cacheMode,

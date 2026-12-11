@@ -23,7 +23,10 @@ import (
 	"deepwiki-site/internal/schema"
 )
 
-const metadataFilename = ".deepwiki-cache.json"
+const (
+	metadataFilename     = ".deepwiki-cache.json"
+	cacheMetadataVersion = 2
+)
 
 // Mode selects how repository source code is cached locally.
 type Mode string
@@ -64,6 +67,7 @@ func (r *Result) Enabled() bool {
 
 // CacheMetadata is persisted as .deepwiki-cache.json inside each cache directory.
 type CacheMetadata struct {
+	Version    int      `json:"version"`
 	CommitHash string   `json:"commit_hash"`
 	Mode       Mode     `json:"mode"`
 	Complete   bool     `json:"complete"`
@@ -112,22 +116,27 @@ func Ensure(ctx context.Context, opts Options) (*Result, error) {
 	citedFiles := normalizeCitedFiles(opts.CitedFiles)
 
 	if !opts.Refresh {
-		if meta, ok := readMetadata(cacheDir); ok && canReuseCache(meta, opts.Mode, opts.CommitHash, citedFiles, cacheDir) {
-			if opts.Progress != nil {
-				fmt.Fprintf(opts.Progress, "  Reusing cached %s code at %s\n", opts.Mode, schema.ShortCommit(opts.CommitHash))
+		if root, err := safefs.OpenDir(cacheDir); err == nil {
+			meta, ok := readMetadataFromDir(root)
+			reusable := ok && canReuseCacheWithDir(root, meta, opts.Mode, opts.CommitHash, citedFiles)
+			_ = root.Close()
+			if reusable {
+				if opts.Progress != nil {
+					fmt.Fprintf(opts.Progress, "  Reusing cached %s code at %s\n", opts.Mode, schema.ShortCommit(opts.CommitHash))
+				}
+				if len(meta.AllFiles) > 0 {
+					return buildResultFromFiles(opts.Mode, opts.CommitHash, cacheDir, citedFiles, meta.AllFiles, opts.Warn, opts.Verbose), nil
+				}
+				res, err := buildResult(opts.Mode, opts.CommitHash, cacheDir, citedFiles, opts.Warn, opts.Verbose)
+				if err != nil {
+					return nil, err
+				}
+				if len(res.AllFiles) > 0 {
+					meta.AllFiles = res.AllFiles
+					_ = writeMetadata(cacheDir, meta)
+				}
+				return res, nil
 			}
-			if len(meta.AllFiles) > 0 {
-				return buildResultFromFiles(opts.Mode, opts.CommitHash, cacheDir, citedFiles, meta.AllFiles, opts.Warn, opts.Verbose), nil
-			}
-			res, err := buildResult(opts.Mode, opts.CommitHash, cacheDir, citedFiles, opts.Warn, opts.Verbose)
-			if err != nil {
-				return nil, err
-			}
-			if len(res.AllFiles) > 0 {
-				meta.AllFiles = res.AllFiles
-				_ = writeMetadata(cacheDir, meta)
-			}
-			return res, nil
 		}
 	}
 
@@ -168,6 +177,7 @@ func Ensure(ctx context.Context, opts Options) (*Result, error) {
 	sort.Strings(presentCited)
 
 	meta := CacheMetadata{
+		Version:    cacheMetadataVersion,
 		CommitHash: opts.CommitHash,
 		Mode:       opts.Mode,
 		Complete:   true,
@@ -194,7 +204,16 @@ func missingGitError(cause error) error {
 }
 
 func canReuseCache(meta CacheMetadata, requestedMode Mode, commitHash string, citedFiles []string, cacheDir string) bool {
-	if !meta.Complete || meta.CommitHash != commitHash {
+	root, err := safefs.OpenDir(cacheDir)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	return canReuseCacheWithDir(root, meta, requestedMode, commitHash, citedFiles)
+}
+
+func canReuseCacheWithDir(root *safefs.Dir, meta CacheMetadata, requestedMode Mode, commitHash string, citedFiles []string) bool {
+	if meta.Version != cacheMetadataVersion || !meta.Complete || meta.CommitHash != commitHash {
 		return false
 	}
 	var checkCited bool
@@ -212,30 +231,15 @@ func canReuseCache(meta CacheMetadata, requestedMode Mode, commitHash string, ci
 	default:
 		return false
 	}
-	root, err := safefs.OpenDir(cacheDir)
-	if err != nil {
-		return false
+	if !checkCited {
+		return true
 	}
-	defer root.Close()
-	hasRegular := func(rel string) bool {
-		f, err := root.OpenRegular(rel)
+	for _, f := range citedFiles {
+		file, err := root.OpenRegular(f)
 		if err != nil {
 			return false
 		}
-		_ = f.Close()
-		return true
-	}
-	for _, f := range meta.AllFiles {
-		if !hasRegular(f) {
-			return false
-		}
-	}
-	if checkCited {
-		for _, f := range citedFiles {
-			if !hasRegular(f) {
-				return false
-			}
-		}
+		_ = file.Close()
 	}
 	return true
 }
@@ -523,7 +527,16 @@ func collectWorktreeFiles(cacheDir string) ([]string, error) {
 }
 
 func readMetadata(cacheDir string) (CacheMetadata, bool) {
-	data, err := os.ReadFile(filepath.Join(cacheDir, metadataFilename))
+	root, err := safefs.OpenDir(cacheDir)
+	if err != nil {
+		return CacheMetadata{}, false
+	}
+	defer root.Close()
+	return readMetadataFromDir(root)
+}
+
+func readMetadataFromDir(root *safefs.Dir) (CacheMetadata, bool) {
+	data, err := root.ReadRegularFile(metadataFilename)
 	if err != nil {
 		return CacheMetadata{}, false
 	}

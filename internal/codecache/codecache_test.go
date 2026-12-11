@@ -612,14 +612,36 @@ func TestEnsureCacheReuseRejectsSymlinks(t *testing.T) {
 			t.Fatalf("symlink intdir: %v", err)
 		}
 		meta := CacheMetadata{
+			Version:    cacheMetadataVersion,
 			CommitHash: sha,
 			Mode:       ModeCited,
 			Complete:   true,
 			CitedFiles: []string{"lib/app.dart"},
 			AllFiles:   []string{"lib/app.dart"},
 		}
+		if !canReuseCache(meta, ModeCited, sha, []string{"lib/app.dart"}, cacheDir) {
+			t.Fatalf("canReuseCache rejected valid cited file lib/app.dart")
+		}
 		if canReuseCache(meta, ModeCited, sha, []string{"lib/app.dart", "intdir/app.dart"}, cacheDir) {
 			t.Fatalf("canReuseCache must reject cited path traversing symlink directory intdir/app.dart")
+		}
+	})
+
+	t.Run("readMetadata rejects symlinked metadata file", func(t *testing.T) {
+		outsideDir := t.TempDir()
+		outsideMeta := filepath.Join(outsideDir, "meta.json")
+		if err := os.WriteFile(outsideMeta, []byte(`{"version":2,"commit_hash":"`+sha+`","mode":"full","complete":true}`), 0o644); err != nil {
+			t.Fatalf("write outside metadata: %v", err)
+		}
+		cacheDir := t.TempDir()
+		if err := os.Symlink(outsideMeta, filepath.Join(cacheDir, metadataFilename)); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("symlinks unsupported: %v", err)
+			}
+			t.Fatalf("symlink metadata: %v", err)
+		}
+		if _, ok := readMetadata(cacheDir); ok {
+			t.Fatalf("readMetadata must not follow a symlinked %s", metadataFilename)
 		}
 	})
 

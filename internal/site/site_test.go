@@ -566,6 +566,30 @@ func TestBuildSkipsSiteRewriteWhenArchiveUnchanged(t *testing.T) {
 	if got := readFileString(t, articlePath); got == "sentinel" {
 		t.Fatalf("expected Refresh=true to rebuild article HTML")
 	}
+
+	// Pre-fix unversioned site cache marker must invalidate the cache without Refresh.
+	markerPath := filepath.Join(outDir, siteCacheMarkerName)
+	var markerMap map[string]any
+	if err := json.Unmarshal([]byte(readFileString(t, markerPath)), &markerMap); err != nil {
+		t.Fatalf("unmarshal site cache marker: %v", err)
+	}
+	delete(markerMap, "version")
+	legacyBytes, err := json.Marshal(markerMap)
+	if err != nil {
+		t.Fatalf("marshal legacy marker: %v", err)
+	}
+	if err := os.WriteFile(markerPath, legacyBytes, 0o644); err != nil {
+		t.Fatalf("write legacy marker: %v", err)
+	}
+	if err := os.WriteFile(articlePath, []byte("stale-pre-fix-html"), 0o644); err != nil {
+		t.Fatalf("write stale sentinel: %v", err)
+	}
+	if err := Build(context.Background(), Options{Archive: archive, OutDir: outDir, BasePath: "/docs"}); err != nil {
+		t.Fatalf("Build on unversioned marker failed: %v", err)
+	}
+	if got := readFileString(t, articlePath); got == "stale-pre-fix-html" {
+		t.Fatalf("expected unversioned site cache marker to trigger rebuild")
+	}
 }
 
 func TestLanguageForPathFastIndex(t *testing.T) {
