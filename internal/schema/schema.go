@@ -266,11 +266,24 @@ func CleanRel(raw string) (string, error) {
 		return "", errors.New("path escapes root")
 	}
 	for _, seg := range strings.Split(cleaned, "/") {
-		if strings.TrimRight(seg, ". ") == "" {
+		if isDotSpaceRelativeSegment(seg) {
 			return "", errors.New("path contains invalid segment")
 		}
 	}
 	return cleaned, nil
+}
+
+func isDotSpaceRelativeSegment(seg string) bool {
+	if seg == "." || seg == ".." {
+		return true
+	}
+	if strings.HasPrefix(seg, ".. ") {
+		return strings.TrimRight(seg[3:], ". ") == ""
+	}
+	if strings.HasPrefix(seg, ". ") {
+		return strings.TrimRight(seg[2:], ". ") == ""
+	}
+	return false
 }
 
 // ShellQuote wraps s in POSIX single quotes, escaping embedded single quotes.
