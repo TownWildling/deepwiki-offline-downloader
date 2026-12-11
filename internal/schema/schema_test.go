@@ -4,7 +4,9 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -580,4 +582,100 @@ func TestLoadArchiveRejectsOversizedZipEntry(t *testing.T) {
 	if err == nil {
 		t.Fatalf("LoadArchive(oversized zip) = nil error, want uncompressed size limit error")
 	}
+}
+
+func TestLoadFromZipWithLimits(t *testing.T) {
+	m := sampleManifest()
+	files := sampleArchiveFiles(t, m)
+	var exactTotal int64
+	var maxFile int64
+	for _, data := range files {
+		n := int64(len(data))
+		exactTotal += n
+		if n > maxFile {
+			maxFile = n
+		}
+	}
+
+	zipPath := filepath.Join(t.TempDir(), "exact.zip")
+	writeZipArchive(t, zipPath, "", files)
+
+	t.Run("exact boundary without double-counting manifest assets", func(t *testing.T) {
+		arch, err := loadFromZipWithLimits(context.Background(), zipPath, maxFile, exactTotal)
+		if err != nil {
+			t.Fatalf("loadFromZipWithLimits at exact limits failed: %v", err)
+		}
+		assertArchiveLoaded(t, arch, m)
+	})
+
+	t.Run("rejects archive exceeding total limit", func(t *testing.T) {
+		_, err := loadFromZipWithLimits(context.Background(), zipPath, maxFile, exactTotal-1)
+		if err == nil {
+			t.Fatalf("expected error when archive exceeds total limit, got nil")
+		}
+		if !strings.Contains(err.Error(), "max total uncompressed size") {
+			t.Fatalf("error = %q, want substring %q", err.Error(), "max total uncompressed size")
+		}
+	})
+
+	t.Run("rejects entry with understated central-directory size", func(t *testing.T) {
+		spoofFiles := sampleArchiveFiles(t, m)
+		spoofFiles["articles/1-overview.md"] = bytes.Repeat([]byte("x"), 4096)
+		spoofPath := filepath.Join(t.TempDir(), "spoofed.zip")
+		writeZipArchive(t, spoofPath, "", spoofFiles)
+
+		raw, err := os.ReadFile(spoofPath)
+		if err != nil {
+			t.Fatalf("read zip: %v", err)
+		}
+		patched := patchZipCentralDirUncompressedSize(t, raw, "articles/1-overview.md", 1)
+		if err := os.WriteFile(spoofPath, patched, 0o644); err != nil {
+			t.Fatalf("write patched zip: %v", err)
+		}
+
+		// Allow manifest.json and other small files, but cap each entry below 4096 bytes.
+		_, err = loadFromZipWithLimits(context.Background(), spoofPath, 2048, 65536)
+		if err == nil {
+			t.Fatalf("expected error for understated entry size, got nil")
+		}
+		if !errors.Is(err, zip.ErrFormat) && !strings.Contains(err.Error(), "max uncompressed size") {
+			t.Fatalf("error = %q, want zip.ErrFormat or size limit error", err.Error())
+		}
+	})
+}
+
+func patchZipCentralDirUncompressedSize(t *testing.T, raw []byte, entryName string, fakeSize uint32) []byte {
+	t.Helper()
+	out := append([]byte(nil), raw...)
+	// Patch local file header (PK\x03\x04) so archive/zip's Open() header check passes.
+	localSig := []byte{0x50, 0x4b, 0x03, 0x04}
+	localPatched := false
+	for i := 0; i+30 <= len(out); i++ {
+		if !bytes.Equal(out[i:i+4], localSig) {
+			continue
+		}
+		nameLen := int(binary.LittleEndian.Uint16(out[i+26 : i+28]))
+		if i+30+nameLen <= len(out) && string(out[i+30:i+30+nameLen]) == entryName {
+			binary.LittleEndian.PutUint32(out[i+22:i+26], fakeSize)
+			localPatched = true
+			break
+		}
+	}
+	if !localPatched {
+		t.Fatalf("local header entry %q not found", entryName)
+	}
+	// Patch central directory header (PK\x01\x02) so f.UncompressedSize64 understates the stream.
+	centralSig := []byte{0x50, 0x4b, 0x01, 0x02}
+	for i := 0; i+46 <= len(out); i++ {
+		if !bytes.Equal(out[i:i+4], centralSig) {
+			continue
+		}
+		nameLen := int(binary.LittleEndian.Uint16(out[i+28 : i+30]))
+		if i+46+nameLen <= len(out) && string(out[i+46:i+46+nameLen]) == entryName {
+			binary.LittleEndian.PutUint32(out[i+24:i+28], fakeSize)
+			return out
+		}
+	}
+	t.Fatalf("central directory entry %q not found", entryName)
+	return nil
 }

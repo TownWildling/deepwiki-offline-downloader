@@ -14,6 +14,13 @@ import (
 	"strings"
 )
 
+const (
+	// Cap uncompressed zip reads per entry (32 MiB) and per archive (256 MiB)
+	// so real DeepWiki archives load while bounding decompression memory.
+	maxZipEntryBytes int64 = 32 << 20
+	maxZipTotalBytes int64 = 256 << 20
+)
+
 // LoadArchive reads and validates a DeepWiki archive from either a plain directory or a .zip file.
 // Zip archives may store manifest.json at the root or inside a single top-level wrapper directory.
 func LoadArchive(ctx context.Context, archivePath string) (*Archive, error) {
@@ -117,6 +124,10 @@ func walkDirSubtree(ctx context.Context, root, subdir string, fn func(rel string
 }
 
 func loadFromZip(ctx context.Context, zipPath string) (*Archive, error) {
+	return loadFromZipWithLimits(ctx, zipPath, maxZipEntryBytes, maxZipTotalBytes)
+}
+
+func loadFromZipWithLimits(ctx context.Context, zipPath string, maxEntryBytes, maxTotalBytes int64) (*Archive, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -156,16 +167,39 @@ func loadFromZip(ctx context.Context, zipPath string) (*Archive, error) {
 		entries[cleaned] = f
 	}
 
+	var totalRead int64
 	readZipEntry := func(f *zip.File) ([]byte, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		remaining := maxTotalBytes - totalRead
+		if f.UncompressedSize64 > uint64(maxEntryBytes) {
+			return nil, fmt.Errorf("zip entry %q exceeds max uncompressed size (%d bytes)", f.Name, maxEntryBytes)
+		}
+		if f.UncompressedSize64 > uint64(remaining) {
+			return nil, fmt.Errorf("zip archive exceeds max total uncompressed size (%d bytes)", maxTotalBytes)
 		}
 		rc, err := f.Open()
 		if err != nil {
 			return nil, err
 		}
 		defer rc.Close()
-		return io.ReadAll(rc)
+		limit := maxEntryBytes
+		if remaining < limit {
+			limit = remaining
+		}
+		data, err := io.ReadAll(io.LimitReader(rc, limit+1))
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(data)) > maxEntryBytes {
+			return nil, fmt.Errorf("zip entry %q exceeds max uncompressed size (%d bytes)", f.Name, maxEntryBytes)
+		}
+		if int64(len(data)) > remaining {
+			return nil, fmt.Errorf("zip archive exceeds max total uncompressed size (%d bytes)", maxTotalBytes)
+		}
+		totalRead += int64(len(data))
+		return data, nil
 	}
 
 	manifestEntry, ok := entries["manifest.json"]
@@ -203,6 +237,9 @@ func loadFromZip(ctx context.Context, zipPath string) (*Archive, error) {
 		}
 		switch {
 		case strings.HasPrefix(rel, "assets/"):
+			if _, loaded := arch.Assets[rel]; loaded {
+				continue
+			}
 			data, err := readZipEntry(f)
 			if err != nil {
 				if ctx.Err() != nil {
@@ -212,6 +249,9 @@ func loadFromZip(ctx context.Context, zipPath string) (*Archive, error) {
 			}
 			arch.Assets[rel] = data
 		case strings.HasPrefix(rel, "diagrams/"):
+			if _, loaded := arch.Diagrams[rel]; loaded {
+				continue
+			}
 			data, err := readZipEntry(f)
 			if err != nil {
 				if ctx.Err() != nil {
@@ -330,9 +370,20 @@ func assembleArchive(ctx context.Context, manifestBytes []byte, readFile func(re
 		if err != nil {
 			continue
 		}
-		if data, err := readFile(cleaned); err == nil {
-			arch.Assets[cleaned] = data
+		if _, loaded := arch.Assets[cleaned]; loaded {
+			continue
 		}
+		data, err := readFile(cleaned)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, fmt.Errorf("read asset %s: %w", cleaned, err)
+		}
+		arch.Assets[cleaned] = data
 	}
 
 	for _, diag := range m.Diagrams {
@@ -343,9 +394,20 @@ func assembleArchive(ctx context.Context, manifestBytes []byte, readFile func(re
 		if err != nil {
 			continue
 		}
-		if data, err := readFile(cleaned); err == nil {
-			arch.Diagrams[cleaned] = string(data)
+		if _, loaded := arch.Diagrams[cleaned]; loaded {
+			continue
 		}
+		data, err := readFile(cleaned)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, fmt.Errorf("read diagram %s: %w", cleaned, err)
+		}
+		arch.Diagrams[cleaned] = string(data)
 	}
 
 	return arch, nil
