@@ -3,6 +3,8 @@ package site
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
+	"io"
 	"regexp"
 	"strconv"
 	"strings"
@@ -49,11 +51,16 @@ type trustedSlots struct {
 	items []string
 }
 
-func (s *trustedSlots) reset() {
+func (s *trustedSlots) reset() error {
 	var raw [12]byte
-	_, _ = rand.Read(raw[:])
+	if _, err := io.ReadFull(rand.Reader, raw[:]); err != nil {
+		s.nonce = ""
+		s.items = s.items[:0]
+		return fmt.Errorf("generate sanitizer nonce: %w", err)
+	}
 	s.nonce = "DWTRUSTED" + hex.EncodeToString(raw[:])
 	s.items = s.items[:0]
+	return nil
 }
 
 func (s *trustedSlots) add(fragment string) string {

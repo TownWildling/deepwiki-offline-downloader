@@ -523,7 +523,9 @@ func renderArticleMarkdown(md string, spans []citation.Span, basePath string, id
 	eng := markdownEnginePool.Get().(*articleMarkdownEngine)
 	defer markdownEnginePool.Put(eng)
 	eng.fcr.diagramCount = 0
-	eng.trusted.reset()
+	if err := eng.trusted.reset(); err != nil {
+		return "", nil, "", err
+	}
 
 	src := []byte(rewritten)
 	doc := eng.md.Parser().Parse(text.NewReader(src))
