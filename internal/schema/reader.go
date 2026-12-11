@@ -21,6 +21,8 @@ const (
 	maxZipTotalBytes int64 = 256 << 20
 )
 
+var errNotRegularFile = errors.New("not a regular file")
+
 // LoadArchive reads and validates a DeepWiki archive from either a plain directory or a .zip file.
 // Zip archives may store manifest.json at the root or inside a single top-level wrapper directory.
 func LoadArchive(ctx context.Context, archivePath string) (*Archive, error) {
@@ -45,7 +47,13 @@ func loadFromDir(ctx context.Context, root string) (*Archive, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	manifestBytes, err := os.ReadFile(filepath.Join(root, "manifest.json"))
+	dirRoot, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, fmt.Errorf("open archive dir %q: %w", root, err)
+	}
+	defer dirRoot.Close()
+
+	manifestBytes, err := readRegularNoFollow(dirRoot, "manifest.json")
 	if err != nil {
 		return nil, fmt.Errorf("read manifest.json: %w", err)
 	}
@@ -58,7 +66,7 @@ func loadFromDir(ctx context.Context, root string) (*Archive, error) {
 		if err != nil {
 			return nil, err
 		}
-		return os.ReadFile(filepath.Join(root, filepath.FromSlash(cleaned)))
+		return readRegularNoFollow(dirRoot, cleaned)
 	}
 
 	arch, err := assembleArchive(ctx, manifestBytes, readFile)
@@ -67,12 +75,12 @@ func loadFromDir(ctx context.Context, root string) (*Archive, error) {
 	}
 
 	// Load all files present under assets/ and diagrams/.
-	if err := walkDirSubtree(ctx, root, "assets", func(rel string, data []byte) {
+	if err := walkDirSubtree(ctx, dirRoot, "assets", func(rel string, data []byte) {
 		arch.Assets[rel] = data
 	}); err != nil {
 		return nil, err
 	}
-	if err := walkDirSubtree(ctx, root, "diagrams", func(rel string, data []byte) {
+	if err := walkDirSubtree(ctx, dirRoot, "diagrams", func(rel string, data []byte) {
 		arch.Diagrams[rel] = string(data)
 	}); err != nil {
 		return nil, err
@@ -81,41 +89,85 @@ func loadFromDir(ctx context.Context, root string) (*Archive, error) {
 	return arch, nil
 }
 
-func walkDirSubtree(ctx context.Context, root, subdir string, fn func(rel string, data []byte)) error {
+func readRegularNoFollow(dirRoot *os.Root, rel string) ([]byte, error) {
+	parts := strings.Split(rel, "/")
+	cur := ""
+	var info os.FileInfo
+	for i, part := range parts {
+		if i == 0 {
+			cur = part
+		} else {
+			cur = cur + "/" + part
+		}
+		var err error
+		info, err = dirRoot.Lstat(filepath.FromSlash(cur))
+		if err != nil {
+			return nil, err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, errNotRegularFile
+		}
+		if i < len(parts)-1 && !info.IsDir() {
+			return nil, errNotRegularFile
+		}
+	}
+	if info == nil || !info.Mode().IsRegular() {
+		return nil, errNotRegularFile
+	}
+	f, err := dirRoot.Open(filepath.FromSlash(rel))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	finfo, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !finfo.Mode().IsRegular() || !os.SameFile(info, finfo) {
+		return nil, errNotRegularFile
+	}
+	return io.ReadAll(f)
+}
+
+func walkDirSubtree(ctx context.Context, dirRoot *os.Root, subdir string, fn func(rel string, data []byte)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	subPath := filepath.Join(root, subdir)
-	info, err := os.Stat(subPath)
+	info, err := dirRoot.Lstat(subdir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		return fmt.Errorf("stat %s: %w", subdir, err)
 	}
-	if !info.IsDir() {
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return nil
 	}
-	return filepath.WalkDir(subPath, func(p string, d fs.DirEntry, err error) error {
+	return fs.WalkDir(dirRoot.FS(), subdir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			return nil
+		}
 		if d.IsDir() {
 			return nil
 		}
-		rel, err := filepath.Rel(root, p)
-		if err != nil {
-			return err
+		if !d.Type().IsRegular() {
+			return nil
 		}
-		cleaned, err := CleanRel(filepath.ToSlash(rel))
+		cleaned, err := CleanRel(p)
 		if err != nil {
 			return nil
 		}
-		data, err := os.ReadFile(p)
+		data, err := readRegularNoFollow(dirRoot, cleaned)
 		if err != nil {
+			if errors.Is(err, errNotRegularFile) {
+				return nil
+			}
 			return fmt.Errorf("read %s: %w", cleaned, err)
 		}
 		fn(cleaned, data)
