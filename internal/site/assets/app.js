@@ -251,7 +251,7 @@
     var isDark = currentTheme() === 'dark';
     window.mermaid.initialize({
       startOnLoad: false,
-      securityLevel: 'loose',
+      securityLevel: 'strict',
       theme: isDark ? 'dark' : 'default'
     });
 
