@@ -675,3 +675,32 @@ process.stdout.write(m[1]);
 		t.Fatalf("modal gh command = %q, want %q", got, want)
 	}
 }
+
+func TestBuildRejectsDotSpaceAssetSegments(t *testing.T) {
+	for _, rawPath := range []string{
+		"assets/.. /escape.txt",
+		"assets/.. ./escape.txt",
+		".. /escape.txt",
+	} {
+		t.Run(rawPath, func(t *testing.T) {
+			parent := t.TempDir()
+			outDir := filepath.Join(parent, "out")
+			arch := makeTestArchive()
+			arch.Assets[rawPath] = []byte("data")
+
+			err := Build(context.Background(), Options{
+				Archive: arch,
+				OutDir:  outDir,
+			})
+			if err == nil {
+				t.Fatalf("Build() with asset %q succeeded, want error", rawPath)
+			}
+			if _, statErr := os.Stat(filepath.Join(parent, "escape.txt")); !os.IsNotExist(statErr) {
+				t.Fatalf("unexpected file outside outDir: %v", statErr)
+			}
+			if _, statErr := os.Stat(filepath.Join(outDir, filepath.FromSlash(rawPath))); !os.IsNotExist(statErr) {
+				t.Fatalf("unexpected file written for rejected asset %q: %v", rawPath, statErr)
+			}
+		})
+	}
+}

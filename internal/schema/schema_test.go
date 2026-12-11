@@ -461,3 +461,103 @@ func TestManifestValidateRepoAndCommitAlphabets(t *testing.T) {
 		})
 	}
 }
+
+func TestCleanRelRejectsTrailingDotSpaceSegments(t *testing.T) {
+	invalid := []string{
+		"assets/.. /escape.txt",
+		"assets/.. ./escape.txt",
+		"assets/.../escape.txt",
+		"assets/. /escape.txt",
+		"assets/.. .",
+		".. /escape.txt",
+		"assets\\.. \\escape.txt",
+		"diagrams/.. /1-overview-1.mmd",
+		"assets/   /escape.txt",
+	}
+	for _, raw := range invalid {
+		t.Run("reject_"+raw, func(t *testing.T) {
+			if got, err := CleanRel(raw); err == nil {
+				t.Fatalf("CleanRel(%q) = %q, want error", raw, got)
+			}
+		})
+	}
+
+	valid := []struct {
+		in   string
+		want string
+	}{
+		{"assets/app.js", "assets/app.js"},
+		{"assets/foo..bar", "assets/foo..bar"},
+		{"assets/foo..bar/baz.png", "assets/foo..bar/baz.png"},
+		{"assets/.hidden", "assets/.hidden"},
+		{"assets/..hidden", "assets/..hidden"},
+		{"diagrams/1-overview-1.mmd", "diagrams/1-overview-1.mmd"},
+	}
+	for _, tc := range valid {
+		t.Run("accept_"+tc.in, func(t *testing.T) {
+			got, err := CleanRel(tc.in)
+			if err != nil {
+				t.Fatalf("CleanRel(%q) unexpected error: %v", tc.in, err)
+			}
+			if got != tc.want {
+				t.Fatalf("CleanRel(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadArchiveSkipsDotSpaceAssetAndDiagramSegments(t *testing.T) {
+	m := sampleManifest()
+	files := sampleArchiveFiles(t, m)
+	files["assets/app.js"] = []byte("console.log(1);\n")
+	files["assets/foo..bar"] = []byte("ok")
+	files["assets/.. /escape.txt"] = []byte("bad")
+	files["assets/.. ./escape.txt"] = []byte("bad")
+	files["diagrams/.. /escape.mmd"] = []byte("flowchart TD\n")
+
+	t.Run("zip", func(t *testing.T) {
+		zipPath := filepath.Join(t.TempDir(), "awesome.zip")
+		writeZipArchive(t, zipPath, "", files)
+		arch, err := LoadArchive(context.Background(), zipPath)
+		if err != nil {
+			t.Fatalf("LoadArchive(zip) error: %v", err)
+		}
+		for _, bad := range []string{"assets/.. /escape.txt", "assets/.. ./escape.txt"} {
+			if _, ok := arch.Assets[bad]; ok {
+				t.Fatalf("zip archive loaded unsafe asset %q", bad)
+			}
+		}
+		if _, ok := arch.Diagrams["diagrams/.. /escape.mmd"]; ok {
+			t.Fatalf("zip archive loaded unsafe diagram")
+		}
+		if _, ok := arch.Assets["assets/app.js"]; !ok {
+			t.Fatalf("zip archive dropped legitimate asset assets/app.js")
+		}
+		if _, ok := arch.Assets["assets/foo..bar"]; !ok {
+			t.Fatalf("zip archive dropped legitimate asset assets/foo..bar")
+		}
+	})
+
+	t.Run("dir", func(t *testing.T) {
+		dir := t.TempDir()
+		writeDirArchive(t, dir, files)
+		arch, err := LoadArchive(context.Background(), dir)
+		if err != nil {
+			t.Fatalf("LoadArchive(dir) error: %v", err)
+		}
+		for _, bad := range []string{"assets/.. /escape.txt", "assets/.. ./escape.txt"} {
+			if _, ok := arch.Assets[bad]; ok {
+				t.Fatalf("dir archive loaded unsafe asset %q", bad)
+			}
+		}
+		if _, ok := arch.Diagrams["diagrams/.. /escape.mmd"]; ok {
+			t.Fatalf("dir archive loaded unsafe diagram")
+		}
+		if _, ok := arch.Assets["assets/app.js"]; !ok {
+			t.Fatalf("dir archive dropped legitimate asset assets/app.js")
+		}
+		if _, ok := arch.Assets["assets/foo..bar"]; !ok {
+			t.Fatalf("dir archive dropped legitimate asset assets/foo..bar")
+		}
+	})
+}
