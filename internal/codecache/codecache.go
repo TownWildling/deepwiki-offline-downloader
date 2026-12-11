@@ -3,6 +3,7 @@ package codecache
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -512,6 +513,24 @@ func readMetadata(cacheDir string) (CacheMetadata, bool) {
 	return meta, true
 }
 
+func createTempFile(dir, prefix string, perm os.FileMode) (*os.File, error) {
+	var buf [8]byte
+	for range 16 {
+		if _, err := rand.Read(buf[:]); err != nil {
+			return nil, err
+		}
+		name := filepath.Join(dir, prefix+hex.EncodeToString(buf[:]))
+		f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+		if err == nil {
+			return f, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, err
+		}
+	}
+	return nil, fmt.Errorf("create temp file in %s: %w", dir, os.ErrExist)
+}
+
 func writeMetadata(cacheDir string, meta CacheMetadata) error {
 	data, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {
@@ -519,7 +538,7 @@ func writeMetadata(cacheDir string, meta CacheMetadata) error {
 	}
 	data = append(data, '\n')
 
-	tmp, err := os.CreateTemp(cacheDir, metadataFilename+".tmp-*")
+	tmp, err := createTempFile(cacheDir, metadataFilename+".tmp-", 0o644)
 	if err != nil {
 		return fmt.Errorf("write %s: %w", metadataFilename, err)
 	}
@@ -532,10 +551,6 @@ func writeMetadata(cacheDir string, meta CacheMetadata) error {
 	}()
 
 	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write %s: %w", metadataFilename, err)
-	}
-	if err := tmp.Chmod(0o644); err != nil {
 		_ = tmp.Close()
 		return fmt.Errorf("write %s: %w", metadataFilename, err)
 	}
