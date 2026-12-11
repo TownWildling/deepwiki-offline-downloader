@@ -679,3 +679,239 @@ func patchZipCentralDirUncompressedSize(t *testing.T, raw []byte, entryName stri
 	t.Fatalf("central directory entry %q not found", entryName)
 	return nil
 }
+
+func TestLoadArchiveDirectoryDoesNotFollowSymlinks(t *testing.T) {
+	const secretText = "OUTSIDE_SECRET_SENTINEL_BYTES"
+
+	createOutsideFiles := func(t *testing.T) (outsideDir, outsideFile string) {
+		t.Helper()
+		outsideDir = t.TempDir()
+		outsideFile = filepath.Join(outsideDir, "secret.txt")
+		if err := os.WriteFile(outsideFile, []byte(secretText), 0o644); err != nil {
+			t.Fatalf("write outside file: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(outsideDir, "1-overview.md"), []byte(secretText), 0o644); err != nil {
+			t.Fatalf("write outside article: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(outsideDir, "nested.png"), []byte(secretText), 0o644); err != nil {
+			t.Fatalf("write outside asset: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(outsideDir, "nested.mmd"), []byte(secretText), 0o644); err != nil {
+			t.Fatalf("write outside diagram: %v", err)
+		}
+		return outsideDir, outsideFile
+	}
+
+	assertNoSecret := func(t *testing.T, arch *Archive) {
+		t.Helper()
+		if arch == nil {
+			return
+		}
+		for slug, body := range arch.Articles {
+			if strings.Contains(body, secretText) {
+				t.Fatalf("article %q leaked outside symlink target bytes", slug)
+			}
+		}
+		for rel, data := range arch.Assets {
+			if bytes.Contains(data, []byte(secretText)) {
+				t.Fatalf("asset %q leaked outside symlink target bytes", rel)
+			}
+		}
+		for rel, body := range arch.Diagrams {
+			if strings.Contains(body, secretText) {
+				t.Fatalf("diagram %q leaked outside symlink target bytes", rel)
+			}
+		}
+	}
+
+	t.Run("rejects symlink article file", func(t *testing.T) {
+		_, outsideFile := createOutsideFiles(t)
+		dir := t.TempDir()
+		m := sampleManifest()
+		writeDirArchive(t, dir, sampleArchiveFiles(t, m))
+
+		articlePath := filepath.Join(dir, "articles", "1-overview.md")
+		if err := os.Remove(articlePath); err != nil {
+			t.Fatalf("remove article: %v", err)
+		}
+		if err := os.Symlink(outsideFile, articlePath); err != nil {
+			t.Fatalf("symlink article: %v", err)
+		}
+
+		arch, err := LoadArchive(context.Background(), dir)
+		assertNoSecret(t, arch)
+		if err == nil {
+			t.Fatalf("LoadArchive succeeded for symlink article, want error")
+		}
+	})
+
+	t.Run("rejects symlink articles directory", func(t *testing.T) {
+		outsideDir, _ := createOutsideFiles(t)
+		dir := t.TempDir()
+		m := sampleManifest()
+		m.TOC = []TocNode{
+			{ID: "1", Title: "Overview", Slug: "1-overview", File: "articles/1-overview.md", Children: []TocNode{}},
+		}
+		files := sampleArchiveFiles(t, m)
+		for k := range files {
+			if strings.HasPrefix(k, "articles/") {
+				delete(files, k)
+			}
+		}
+		writeDirArchive(t, dir, files)
+		if err := os.Symlink(outsideDir, filepath.Join(dir, "articles")); err != nil {
+			t.Fatalf("symlink articles dir: %v", err)
+		}
+
+		arch, err := LoadArchive(context.Background(), dir)
+		assertNoSecret(t, arch)
+		if err == nil {
+			t.Fatalf("LoadArchive succeeded for symlink articles dir, want error")
+		}
+	})
+
+	t.Run("rejects symlink manifest.json", func(t *testing.T) {
+		dir := t.TempDir()
+		m := sampleManifest()
+		files := sampleArchiveFiles(t, m)
+		outsideDir := t.TempDir()
+		outsideManifest := filepath.Join(outsideDir, "manifest.json")
+		if err := os.WriteFile(outsideManifest, files["manifest.json"], 0o644); err != nil {
+			t.Fatalf("write outside manifest: %v", err)
+		}
+		delete(files, "manifest.json")
+		writeDirArchive(t, dir, files)
+		if err := os.Symlink(outsideManifest, filepath.Join(dir, "manifest.json")); err != nil {
+			t.Fatalf("symlink manifest.json: %v", err)
+		}
+
+		_, err := LoadArchive(context.Background(), dir)
+		if err == nil {
+			t.Fatalf("LoadArchive succeeded for symlink manifest.json, want error")
+		}
+	})
+
+	t.Run("rejects manifest-listed symlink asset and diagram", func(t *testing.T) {
+		_, outsideFile := createOutsideFiles(t)
+
+		// Manifest-listed symlink asset
+		dirAsset := t.TempDir()
+		m := sampleManifest()
+		writeDirArchive(t, dirAsset, sampleArchiveFiles(t, m))
+		assetPath := filepath.Join(dirAsset, "assets", "architecture.png")
+		if err := os.Remove(assetPath); err != nil {
+			t.Fatalf("remove asset: %v", err)
+		}
+		if err := os.Symlink(outsideFile, assetPath); err != nil {
+			t.Fatalf("symlink asset: %v", err)
+		}
+		arch, err := LoadArchive(context.Background(), dirAsset)
+		assertNoSecret(t, arch)
+		if err == nil {
+			t.Fatalf("LoadArchive succeeded for manifest-listed symlink asset, want error")
+		}
+
+		// Manifest-listed symlink diagram
+		dirDiag := t.TempDir()
+		writeDirArchive(t, dirDiag, sampleArchiveFiles(t, m))
+		diagPath := filepath.Join(dirDiag, "diagrams", "1-overview-1.mmd")
+		if err := os.Remove(diagPath); err != nil {
+			t.Fatalf("remove diagram: %v", err)
+		}
+		if err := os.Symlink(outsideFile, diagPath); err != nil {
+			t.Fatalf("symlink diagram: %v", err)
+		}
+		arch, err = LoadArchive(context.Background(), dirDiag)
+		assertNoSecret(t, arch)
+		if err == nil {
+			t.Fatalf("LoadArchive succeeded for manifest-listed symlink diagram, want error")
+		}
+	})
+
+	t.Run("skips symlink files and symlink dirs in assets and diagrams while reading regular files", func(t *testing.T) {
+		outsideDir, outsideFile := createOutsideFiles(t)
+		dir := t.TempDir()
+		m := sampleManifest()
+		files := sampleArchiveFiles(t, m)
+		files["assets/sub/regular.png"] = []byte("REGULAR_ASSET")
+		files["diagrams/sub/regular.mmd"] = []byte("flowchart LR\n  X --> Y\n")
+		writeDirArchive(t, dir, files)
+
+		symlinks := []struct {
+			target string
+			link   string
+		}{
+			{outsideFile, filepath.Join(dir, "assets", "leak.txt")},
+			{outsideDir, filepath.Join(dir, "assets", "dirlink")},
+			{filepath.Join("sub", "regular.png"), filepath.Join(dir, "assets", "inroot.png")},
+			{"sub", filepath.Join(dir, "assets", "inrootdir")},
+			{outsideFile, filepath.Join(dir, "diagrams", "leak.mmd")},
+			{outsideDir, filepath.Join(dir, "diagrams", "dirlink")},
+			{filepath.Join("sub", "regular.mmd"), filepath.Join(dir, "diagrams", "inroot.mmd")},
+			{"sub", filepath.Join(dir, "diagrams", "inrootdir")},
+		}
+		for _, s := range symlinks {
+			if err := os.Symlink(s.target, s.link); err != nil {
+				t.Fatalf("symlink %s -> %s: %v", s.link, s.target, err)
+			}
+		}
+
+		arch, err := LoadArchive(context.Background(), dir)
+		if err != nil {
+			t.Fatalf("LoadArchive error: %v", err)
+		}
+		assertNoSecret(t, arch)
+		assertArchiveLoaded(t, arch, m)
+
+		if got := string(arch.Assets["assets/sub/regular.png"]); got != "REGULAR_ASSET" {
+			t.Fatalf("assets/sub/regular.png = %q, want %q", got, "REGULAR_ASSET")
+		}
+		if got := arch.Diagrams["diagrams/sub/regular.mmd"]; !strings.Contains(got, "X --> Y") {
+			t.Fatalf("diagrams/sub/regular.mmd = %q, want regular diagram", got)
+		}
+		for _, bad := range []string{"assets/leak.txt", "assets/dirlink", "assets/dirlink/nested.png", "assets/inroot.png", "assets/inrootdir/regular.png"} {
+			if _, ok := arch.Assets[bad]; ok {
+				t.Fatalf("unexpected symlink asset %q loaded", bad)
+			}
+		}
+		for _, bad := range []string{"diagrams/leak.mmd", "diagrams/dirlink", "diagrams/dirlink/nested.mmd", "diagrams/inroot.mmd", "diagrams/inrootdir/regular.mmd"} {
+			if _, ok := arch.Diagrams[bad]; ok {
+				t.Fatalf("unexpected symlink diagram %q loaded", bad)
+			}
+		}
+	})
+
+	t.Run("skips symlinked top-level assets and diagrams directories", func(t *testing.T) {
+		outsideDir, _ := createOutsideFiles(t)
+		dir := t.TempDir()
+		m := sampleManifest()
+		m.Assets = nil
+		m.Diagrams = nil
+		files := sampleArchiveFiles(t, m)
+		delete(files, "assets/architecture.png")
+		delete(files, "diagrams/1-overview-1.mmd")
+		writeDirArchive(t, dir, files)
+
+		if err := os.Symlink(outsideDir, filepath.Join(dir, "assets")); err != nil {
+			t.Fatalf("symlink assets dir: %v", err)
+		}
+		if err := os.Symlink(outsideDir, filepath.Join(dir, "diagrams")); err != nil {
+			t.Fatalf("symlink diagrams dir: %v", err)
+		}
+
+		arch, err := LoadArchive(context.Background(), dir)
+		if err != nil {
+			t.Fatalf("LoadArchive error: %v", err)
+		}
+		assertNoSecret(t, arch)
+		if len(arch.Assets) != 0 {
+			t.Fatalf("len(Assets) = %d, want 0", len(arch.Assets))
+		}
+		if len(arch.Diagrams) != 0 {
+			t.Fatalf("len(Diagrams) = %d, want 0", len(arch.Diagrams))
+		}
+		if !strings.Contains(arch.Articles["1-overview"], "Hello world.") {
+			t.Fatalf("regular article 1-overview was not loaded")
+		}
+	})
+}
