@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"html"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -373,7 +375,7 @@ func TestBuildWithoutCodeCache(t *testing.T) {
 	for _, want := range []string{
 		"not on disk",
 		"GitHub CLI",
-		"gh repo clone sindresorhus/awesome",
+		`id="dw-gh-clone-cmd"`,
 		`id="dw-file-tree"`,
 		`id="dw-file-filter"`,
 		`id="dw-uncached-selected"`,
@@ -382,6 +384,15 @@ func TestBuildWithoutCodeCache(t *testing.T) {
 		if !strings.Contains(codeHTML, want) {
 			t.Errorf("uncached /code/index.html missing %q", want)
 		}
+	}
+	cloneRe := regexp.MustCompile(`<pre[^>]*id="dw-gh-clone-cmd"[^>]*>([^<]*)</pre>`)
+	m := cloneRe.FindStringSubmatch(codeHTML)
+	if len(m) != 2 {
+		t.Fatalf("uncached /code/index.html missing #dw-gh-clone-cmd content")
+	}
+	wantClone := "gh repo clone 'sindresorhus/awesome' && cd -- 'awesome' && git checkout 'c4919d35a1b2c3d4e5f60718293a4b5c6d7e8f90'"
+	if got := html.UnescapeString(m[1]); got != wantClone {
+		t.Errorf("#dw-gh-clone-cmd textContent = %q, want %q", got, wantClone)
 	}
 	var codeIdx codeIndexJSON
 	if err := json.Unmarshal([]byte(readFileString(t, filepath.Join(outDir, "code-data", "index.json"))), &codeIdx); err != nil {
@@ -583,5 +594,84 @@ func TestBuildRespectsCanceledContext(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(outDir, siteCacheMarkerName)); !os.IsNotExist(statErr) {
 		t.Fatalf("expected no site cache marker after cancel")
+	}
+}
+
+func TestAppJSQuotesGHCommands(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available")
+	}
+	outDir := t.TempDir()
+	archive := makeTestArchive()
+	archive.Articles["1-overview"] = "# Overview\n\nSee [docs/note;1'2$a.md:5-8]() for details.\n"
+	if err := Build(context.Background(), Options{Archive: archive, OutDir: outDir}); err != nil {
+		t.Fatalf("Build failed: %v", err)
+	}
+
+	appJSPath := filepath.Join(outDir, "assets", "app.js")
+	script := `
+const fs = require('fs');
+const vm = require('vm');
+const code = fs.readFileSync(process.argv[1], 'utf8');
+const listeners = [];
+const elements = {
+  'dw-code-modal': { hidden: true, addEventListener() {} },
+  'dw-modal-title': { textContent: '' },
+  'dw-modal-lang': { textContent: '' },
+  'dw-modal-range': { textContent: '', hidden: true },
+  'dw-modal-open-page': { href: '', hidden: true },
+  'dw-modal-body': { innerHTML: '' },
+  'dw-modal-close': { addEventListener() {} },
+};
+const bodyAttrs = {
+  'data-base-path': '',
+  'data-has-code-cache': 'false',
+  'data-cache-mode': 'none',
+  'data-owner': 'sindresorhus',
+  'data-repo': 'awesome',
+  'data-commit': 'c4919d35a1b2c3d4e5f60718293a4b5c6d7e8f90',
+  'data-page': 'article',
+};
+const sandbox = {
+  window: { location: { search: '', hash: '' }, history: { replaceState() {} } },
+  document: {
+    body: { getAttribute: (k) => bodyAttrs[k] ?? null },
+    documentElement: { classList: { contains: () => false, add() {}, remove() {} } },
+    getElementById: (id) => elements[id] || null,
+    querySelectorAll: () => [],
+    addEventListener: (ev, fn) => { if (ev === 'click') listeners.push(fn); },
+  },
+  navigator: {},
+  URLSearchParams,
+  encodeURIComponent,
+  parseInt,
+  console,
+};
+vm.runInNewContext(code, sandbox);
+const citeEl = {
+  getAttribute(k) {
+    return { 'data-path': "docs/note;1'2$a.md", 'data-start': '5', 'data-end': '8' }[k] || '';
+  },
+};
+for (const fn of listeners) {
+  fn({ target: { closest: (sel) => sel === 'a.dw-cite' ? citeEl : null }, preventDefault() {} });
+}
+const m = elements['dw-modal-body'].innerHTML.match(/<pre class="dw-gh-cmd">([\s\S]*?)<\/pre>/);
+if (!m) {
+  console.error('missing dw-gh-cmd in modal HTML:', elements['dw-modal-body'].innerHTML);
+  process.exit(1);
+}
+process.stdout.write(m[1]);
+`
+	cmd := exec.Command(nodePath, "-e", script, appJSPath)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node harness failed: %v\n%s", err, out)
+	}
+	got := html.UnescapeString(string(out))
+	want := `gh api 'repos/sindresorhus/awesome/contents/docs/note;1'\''2$a.md?ref=c4919d35a1b2c3d4e5f60718293a4b5c6d7e8f90' -q .content | base64 -d | sed -n '5,8p'`
+	if got != want {
+		t.Fatalf("modal gh command = %q, want %q", got, want)
 	}
 }

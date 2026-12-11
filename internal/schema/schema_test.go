@@ -404,3 +404,60 @@ func TestLoadArchiveSanitizesUnsafeSlugs(t *testing.T) {
 		t.Fatalf("missing sanitized article key %q", wantSlug2)
 	}
 }
+
+func TestManifestValidateRepoAndCommitAlphabets(t *testing.T) {
+	invalidCases := []struct {
+		name   string
+		mutate func(*Manifest)
+		errSub string
+	}{
+		{"owner with semicolon", func(m *Manifest) { m.Owner = "sindre;sorhus" }, "owner"},
+		{"owner with slash", func(m *Manifest) { m.Owner = "sindre/sorhus" }, "owner"},
+		{"owner with space", func(m *Manifest) { m.Owner = "sindre sorhus" }, "owner"},
+		{"owner leading hyphen", func(m *Manifest) { m.Owner = "-sindresorhus" }, "owner"},
+		{"owner trailing hyphen", func(m *Manifest) { m.Owner = "sindresorhus-" }, "owner"},
+		{"repo with semicolon", func(m *Manifest) { m.Repo = "awesome;1" }, "repo"},
+		{"repo with quote", func(m *Manifest) { m.Repo = "awesome'1" }, "repo"},
+		{"repo with slash", func(m *Manifest) { m.Repo = "awesome/sub" }, "repo"},
+		{"repo dot", func(m *Manifest) { m.Repo = "." }, "repo"},
+		{"repo dotdot", func(m *Manifest) { m.Repo = ".." }, "repo"},
+		{"commit non-hex", func(m *Manifest) { m.CommitHash = "main" }, "commit_hash"},
+		{"commit with semicolon", func(m *Manifest) { m.CommitHash = "c4919d35;1" }, "commit_hash"},
+		{"commit too short", func(m *Manifest) { m.CommitHash = "abc" }, "commit_hash"},
+		{"commit too long", func(m *Manifest) { m.CommitHash = strings.Repeat("a", 65) }, "commit_hash"},
+	}
+	for _, tc := range invalidCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			m := sampleManifest()
+			tc.mutate(&m)
+			err := m.Validate()
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.errSub)
+			}
+			if !strings.Contains(err.Error(), tc.errSub) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.errSub)
+			}
+		})
+	}
+
+	validCases := []struct {
+		name   string
+		mutate func(*Manifest)
+	}{
+		{"dotted repo", func(m *Manifest) { m.Repo = ".github" }},
+		{"repo with dot and dash", func(m *Manifest) { m.Repo = "awesome.js-1" }},
+		{"owner with hyphen and underscore", func(m *Manifest) { m.Owner = "my-org_1" }},
+		{"single-char owner and repo", func(m *Manifest) { m.Owner = "o"; m.Repo = "r" }},
+		{"short hex commit", func(m *Manifest) { m.CommitHash = "c4919d3" }},
+		{"sha256 hex commit", func(m *Manifest) { m.CommitHash = strings.Repeat("a1b2", 16) }},
+	}
+	for _, tc := range validCases {
+		t.Run("accept_"+tc.name, func(t *testing.T) {
+			m := sampleManifest()
+			tc.mutate(&m)
+			if err := m.Validate(); err != nil {
+				t.Fatalf("Validate() unexpected error: %v", err)
+			}
+		})
+	}
+}

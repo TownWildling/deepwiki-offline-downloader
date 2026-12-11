@@ -185,9 +185,9 @@ func TestBuildModeNone(t *testing.T) {
 		}
 	}
 
-	// Verify snippet without cache contains gh CLI command.
+	// Verify snippet without cache contains quoted gh CLI command.
 	snip := mustRead(t, filepath.Join(outDir, "snippets", "lib", "app.dart", "L2-L4.md"))
-	wantGH := "gh api repos/sindresorhus/awesome/contents/lib/app.dart?ref=c4919d35a1b2c3d4e5f60718293a4b5c6d7e8f90 --jq .content | base64 -d | sed -n '2,4p'"
+	wantGH := "gh api 'repos/sindresorhus/awesome/contents/lib/app.dart?ref=c4919d35a1b2c3d4e5f60718293a4b5c6d7e8f90' --jq .content | base64 -d | sed -n '2,4p'"
 	if !strings.Contains(snip, wantGH) {
 		t.Errorf("snippet missing gh command %q\ngot:\n%s", wantGH, snip)
 	}
@@ -526,5 +526,25 @@ func TestBuildRespectsCanceledContext(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(outDir, modelCacheMarkerName)); !os.IsNotExist(statErr) {
 		t.Fatalf("expected no model cache marker after cancel")
+	}
+}
+
+func TestRenderSnippetWithoutCacheQuotesMetacharacterPath(t *testing.T) {
+	outDir := t.TempDir()
+	archive := sampleArchive()
+	archive.Articles["1-overview"] = "# Overview\n\nSee [docs/note;1'2$a.md:3-5]() for details.\n"
+
+	if _, err := Build(context.Background(), Options{
+		Archive: archive,
+		Cache:   nil,
+		OutDir:  outDir,
+	}); err != nil {
+		t.Fatalf("Build(ModeNone) failed: %v", err)
+	}
+
+	snip := mustRead(t, filepath.Join(outDir, "snippets", "docs", "note;1'2$a.md", "L3-L5.md"))
+	wantGH := `gh api 'repos/sindresorhus/awesome/contents/docs/note;1'\''2$a.md?ref=c4919d35a1b2c3d4e5f60718293a4b5c6d7e8f90' --jq .content | base64 -d | sed -n '3,5p'`
+	if !strings.Contains(snip, wantGH) {
+		t.Fatalf("snippet missing quoted gh command %q\ngot:\n%s", wantGH, snip)
 	}
 }
