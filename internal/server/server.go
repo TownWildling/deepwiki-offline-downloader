@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path"
@@ -167,7 +168,7 @@ func Serve(ctx context.Context, opts Options) error {
 
 	handler := NewHandler(opts.Dir)
 	if isLoopbackAddr(ln.Addr()) {
-		handler = requireLoopbackHost(handler)
+		handler = requireLoopbackHost(handler, host)
 	}
 
 	srv := &http.Server{
@@ -254,9 +255,15 @@ func isLoopbackAddr(addr net.Addr) bool {
 	return ok && tcpAddr.IP != nil && tcpAddr.IP.IsLoopback()
 }
 
-func requireLoopbackHost(next http.Handler) http.Handler {
+func requireLoopbackHost(next http.Handler, boundHost string) http.Handler {
+	allowedName := ""
+	if boundHost != "" {
+		if _, err := netip.ParseAddr(boundHost); err != nil {
+			allowedName = strings.ToLower(boundHost)
+		}
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !isAllowedLoopbackHost(r.Host) {
+		if !isAllowedLoopbackHost(r.Host, allowedName) {
 			http.Error(w, "forbidden host", http.StatusForbidden)
 			return
 		}
@@ -264,29 +271,37 @@ func requireLoopbackHost(next http.Handler) http.Handler {
 	})
 }
 
-func isAllowedLoopbackHost(hostHeader string) bool {
+func isAllowedLoopbackHost(hostHeader, allowedName string) bool {
 	if hostHeader == "" {
 		return false
 	}
+
 	host := hostHeader
+	bracketed := false
 	if h, port, err := net.SplitHostPort(hostHeader); err == nil {
 		if !isValidPort(port) {
 			return false
 		}
 		host = h
-	} else if hostHeader == "[::1]" {
+		bracketed = strings.HasPrefix(hostHeader, "[")
+	} else if strings.HasPrefix(hostHeader, "[") && strings.HasSuffix(hostHeader, "]") {
+		host = hostHeader[1 : len(hostHeader)-1]
+		bracketed = true
+	} else if strings.ContainsAny(hostHeader, ":[]") {
+		return false
+	}
+
+	if bracketed {
+		addr, err := netip.ParseAddr(host)
+		return err == nil && addr.Is6() && !addr.Is4In6() && addr.IsLoopback()
+	}
+
+	lower := strings.ToLower(host)
+	if lower == "localhost" || (allowedName != "" && lower == allowedName) {
 		return true
-	} else if strings.Contains(hostHeader, ":") {
-		return false
 	}
-	switch strings.ToLower(host) {
-	case "localhost", "127.0.0.1":
-		return !strings.HasPrefix(hostHeader, "[")
-	case "::1":
-		return strings.HasPrefix(hostHeader, "[::1]:")
-	default:
-		return false
-	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.Is4() && addr.IsLoopback()
 }
 
 func isValidPort(port string) bool {
