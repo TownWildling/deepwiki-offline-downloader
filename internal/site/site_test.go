@@ -2,6 +2,7 @@ package site
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -990,6 +991,31 @@ process.stdout.write(JSON.stringify(calls));
 		return fmt.Errorf("mermaid.initialize securityLevel = %q, want %q", level, "strict")
 	}
 	return nil
+}
+
+type errReader struct{ err error }
+
+func (r errReader) Read([]byte) (int, error) { return 0, r.err }
+
+func TestRenderArticleMarkdownFailsWhenNonceReadFails(t *testing.T) {
+	orig := rand.Reader
+	readErr := errors.New("entropy unavailable")
+	rand.Reader = errReader{err: readErr}
+	t.Cleanup(func() { rand.Reader = orig })
+
+	const zeroSlot = "DWTRUSTED000000000000000000000000I0E"
+	md := "```go\npackage p\n```\n\n" +
+		`<img alt="` + zeroSlot + `" src="arch.png">` + "\n"
+	htmlOut, _, _, err := renderArticleMarkdown(md, nil, "", nil, nil, nil)
+	if err == nil {
+		t.Fatalf("render succeeded after the nonce read failed:\n%s", htmlOut)
+	}
+	if !errors.Is(err, readErr) {
+		t.Fatalf("render err = %v, want the nonce read error", err)
+	}
+	if htmlOut != "" {
+		t.Fatalf("failed nonce read still returned HTML:\n%s", htmlOut)
+	}
 }
 
 func TestBuildMermaidUsesStrictSecurityLevel(t *testing.T) {
