@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -418,6 +419,62 @@ func TestOnDemandHighlightEndpoint(t *testing.T) {
 	}
 }
 
+func doRawHostRequest(t *testing.T, dialAddr, reqPath, hostHeader string) (int, string) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", dialAddr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial %s: %v", dialAddr, err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+
+	rawReq := fmt.Sprintf("GET /%s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", reqPath, hostHeader)
+	if _, err := io.WriteString(conn, rawReq); err != nil {
+		t.Fatalf("write request for Host %q: %v", hostHeader, err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
+	if err != nil {
+		t.Fatalf("read response for Host %q: %v", hostHeader, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body for Host %q: %v", hostHeader, err)
+	}
+	return resp.StatusCode, string(body)
+}
+
+func reservePortOnHost(t *testing.T, host string) (int, bool) {
+	t.Helper()
+	ln, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
+	if err != nil {
+		return 0, false
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port, true
+}
+
+func findLoopbackAlias() string {
+	for _, candidate := range []string{"ip6-localhost", "localhost6", "localhost4", "localhost.localdomain"} {
+		ips, err := net.LookupIP(candidate)
+		if err != nil || len(ips) == 0 {
+			continue
+		}
+		allLoopback := true
+		for _, ip := range ips {
+			if !ip.IsLoopback() {
+				allLoopback = false
+				break
+			}
+		}
+		if allLoopback {
+			return candidate
+		}
+	}
+	return ""
+}
+
 func TestServeHostHeaderAllowlistOnLoopback(t *testing.T) {
 	dir := t.TempDir()
 	writeFixtureFile(t, dir, "index.html", "home")
@@ -441,8 +498,8 @@ func TestServeHostHeaderAllowlistOnLoopback(t *testing.T) {
 		})
 	}()
 
-	baseURL := waitForLine(t, &out)
-	client := &http.Client{Timeout: 2 * time.Second}
+	_ = waitForLine(t, &out)
+	dialAddr := fmt.Sprintf("127.0.0.1:%d", port)
 
 	allowedHosts := []string{
 		fmt.Sprintf("127.0.0.1:%d", port),
@@ -452,22 +509,18 @@ func TestServeHostHeaderAllowlistOnLoopback(t *testing.T) {
 		"LOCALHOST",
 		fmt.Sprintf("[::1]:%d", port),
 		"[::1]",
+		fmt.Sprintf("[0:0:0:0:0:0:0:1]:%d", port),
+		"[0:0:0:0:0:0:0:1]",
+		fmt.Sprintf("[::0:1]:%d", port),
+		fmt.Sprintf("[0000:0000:0000:0000:0000:0000:0000:0001]:%d", port),
+		fmt.Sprintf("[::1%%lo]:%d", port),
+		"[::1%lo]",
 	}
 	for _, hostHeader := range allowedHosts {
 		t.Run("allow_"+hostHeader, func(t *testing.T) {
-			req, err := http.NewRequest(http.MethodGet, baseURL+"code/main.go", nil)
-			if err != nil {
-				t.Fatalf("new request: %v", err)
-			}
-			req.Host = hostHeader
-			resp, err := client.Do(req)
-			if err != nil {
-				t.Fatalf("do request: %v", err)
-			}
-			body, _ := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
-			if resp.StatusCode != http.StatusOK || string(body) != "package main\n" {
-				t.Fatalf("Host %q -> (%d, %q), want (200, %q)", hostHeader, resp.StatusCode, string(body), "package main\n")
+			status, body := doRawHostRequest(t, dialAddr, "code/main.go", hostHeader)
+			if status != http.StatusOK || body != "package main\n" {
+				t.Fatalf("Host %q -> (%d, %q), want (200, %q)", hostHeader, status, body, "package main\n")
 			}
 		})
 	}
@@ -478,26 +531,23 @@ func TestServeHostHeaderAllowlistOnLoopback(t *testing.T) {
 		"localhost.rebind.example",
 		"127.0.0.1.rebind.example:8080",
 		"localhost:notaport",
+		"[127.0.0.1]:8080",
+		"[localhost]:8080",
+		"[::1].",
+		"[::1%]:8080",
+		"[::ffff:127.0.0.1]:8080",
+		"[fe80::1]:8080",
+		"192.0.2.1:8080",
 	}
 	for _, hostHeader := range rejectedHosts {
 		for _, reqPath := range []string{"code/main.go", "code-data/highlight?file=main.go"} {
 			t.Run("reject_"+hostHeader+"_"+reqPath, func(t *testing.T) {
-				req, err := http.NewRequest(http.MethodGet, baseURL+reqPath, nil)
-				if err != nil {
-					t.Fatalf("new request: %v", err)
+				status, body := doRawHostRequest(t, dialAddr, reqPath, hostHeader)
+				if status != http.StatusForbidden {
+					t.Fatalf("Host %q %s -> status %d (body %q), want 403", hostHeader, reqPath, status, body)
 				}
-				req.Host = hostHeader
-				resp, err := client.Do(req)
-				if err != nil {
-					t.Fatalf("do request: %v", err)
-				}
-				body, _ := io.ReadAll(resp.Body)
-				_ = resp.Body.Close()
-				if resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusMisdirectedRequest {
-					t.Fatalf("Host %q %s -> status %d (body %q), want 403 or 421", hostHeader, reqPath, resp.StatusCode, string(body))
-				}
-				if strings.Contains(string(body), "package main") {
-					t.Fatalf("Host %q %s leaked file body: %q", hostHeader, reqPath, string(body))
+				if body != "forbidden host\n" {
+					t.Fatalf("Host %q %s -> body %q, want %q", hostHeader, reqPath, body, "forbidden host\n")
 				}
 			})
 		}
@@ -509,52 +559,148 @@ func TestServeHostHeaderAllowlistOnLoopback(t *testing.T) {
 	}
 }
 
-func TestServeAllowsForeignHostOnNonLoopback(t *testing.T) {
-	dir := t.TempDir()
-	writeFixtureFile(t, dir, "index.html", "home")
-	writeFixtureFile(t, dir, "code/main.go", "package main\n")
-
-	ln, err := net.Listen("tcp", "0.0.0.0:0")
-	if err != nil {
-		t.Fatalf("reserve 0.0.0.0 port: %v", err)
+func TestServeLoopbackAlternativeBindsAllowPrintedURLAndRejectForeignHost(t *testing.T) {
+	cases := []struct {
+		name            string
+		host            string
+		extraAllowHosts func(port int) []string
+	}{
+		{
+			name: "ipv6_loopback",
+			host: "::1",
+			extraAllowHosts: func(port int) []string {
+				return []string{
+					fmt.Sprintf("[0:0:0:0:0:0:0:1]:%d", port),
+					"[0:0:0:0:0:0:0:1]",
+					fmt.Sprintf("[::1%%lo]:%d", port),
+				}
+			},
+		},
+		{
+			name: "ipv4_noncanonical_loopback",
+			host: "127.0.0.2",
+		},
 	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	var out lockedBuffer
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- Serve(ctx, Options{
-			Dir:    dir,
-			Host:   "0.0.0.0",
-			Port:   port,
-			NoOpen: true,
-			Out:    &out,
+	if alias := findLoopbackAlias(); alias != "" {
+		cases = append(cases, struct {
+			name            string
+			host            string
+			extraAllowHosts func(port int) []string
+		}{
+			name: "hosts_loopback_alias_" + alias,
+			host: alias,
 		})
-	}()
-
-	_ = waitForLine(t, &out)
-	client := &http.Client{Timeout: 2 * time.Second}
-	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/code/main.go", port), nil)
-	if err != nil {
-		t.Fatalf("new request: %v", err)
-	}
-	req.Host = fmt.Sprintf("preview.example:%d", port)
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("do request: %v", err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || string(body) != "package main\n" {
-		t.Fatalf("non-loopback Host %q -> (%d, %q), want (200, %q)", req.Host, resp.StatusCode, string(body), "package main\n")
 	}
 
-	cancel()
-	if err := <-errCh; err != nil {
-		t.Fatalf("Serve returned error: %v", err)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			port, ok := reservePortOnHost(t, tc.host)
+			if !ok {
+				t.Skipf("cannot listen on %s", tc.host)
+			}
+
+			dir := t.TempDir()
+			writeFixtureFile(t, dir, "index.html", "home")
+			writeFixtureFile(t, dir, "code/main.go", "package main\n")
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var out lockedBuffer
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- Serve(ctx, Options{
+					Dir:    dir,
+					Host:   tc.host,
+					Port:   port,
+					NoOpen: true,
+					Out:    &out,
+				})
+			}()
+
+			baseURL := waitForLine(t, &out)
+			client := &http.Client{Timeout: 2 * time.Second}
+			dialAddr := net.JoinHostPort(tc.host, fmt.Sprintf("%d", port))
+
+			resp, err := client.Get(baseURL + "code/main.go")
+			if err != nil {
+				t.Fatalf("GET %scode/main.go: %v", baseURL, err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || string(body) != "package main\n" {
+				t.Fatalf("GET printed URL %scode/main.go -> (%d, %q), want (200, %q)", baseURL, resp.StatusCode, string(body), "package main\n")
+			}
+
+			if tc.extraAllowHosts != nil {
+				for _, hostHeader := range tc.extraAllowHosts(port) {
+					status, body := doRawHostRequest(t, dialAddr, "code/main.go", hostHeader)
+					if status != http.StatusOK || body != "package main\n" {
+						t.Fatalf("Host %q -> (%d, %q), want (200, %q)", hostHeader, status, body, "package main\n")
+					}
+				}
+			}
+
+			foreignHost := fmt.Sprintf("rebind.example:%d", port)
+			status, rawBody := doRawHostRequest(t, dialAddr, "code/main.go", foreignHost)
+			if status != http.StatusForbidden || rawBody != "forbidden host\n" {
+				t.Fatalf("foreign Host %q -> (%d, %q), want (403, %q)", foreignHost, status, rawBody, "forbidden host\n")
+			}
+
+			cancel()
+			if err := <-errCh; err != nil {
+				t.Fatalf("Serve returned error: %v", err)
+			}
+		})
+	}
+}
+
+func TestServeAllowsForeignHostOnNonLoopback(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		bindHost string
+		dialHost string
+	}{
+		{name: "ipv4_wildcard", bindHost: "0.0.0.0", dialHost: "127.0.0.1"},
+		{name: "ipv6_wildcard", bindHost: "::", dialHost: "::1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			port, ok := reservePortOnHost(t, tc.bindHost)
+			if !ok {
+				t.Skipf("cannot listen on %s", tc.bindHost)
+			}
+
+			dir := t.TempDir()
+			writeFixtureFile(t, dir, "index.html", "home")
+			writeFixtureFile(t, dir, "code/main.go", "package main\n")
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var out lockedBuffer
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- Serve(ctx, Options{
+					Dir:    dir,
+					Host:   tc.bindHost,
+					Port:   port,
+					NoOpen: true,
+					Out:    &out,
+				})
+			}()
+
+			_ = waitForLine(t, &out)
+			dialAddr := net.JoinHostPort(tc.dialHost, fmt.Sprintf("%d", port))
+			foreignHost := fmt.Sprintf("preview.example:%d", port)
+			status, body := doRawHostRequest(t, dialAddr, "code/main.go", foreignHost)
+			if status != http.StatusOK || body != "package main\n" {
+				t.Fatalf("non-loopback Host %q -> (%d, %q), want (200, %q)", foreignHost, status, body, "package main\n")
+			}
+
+			cancel()
+			if err := <-errCh; err != nil {
+				t.Fatalf("Serve returned error: %v", err)
+			}
+		})
 	}
 }
