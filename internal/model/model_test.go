@@ -548,3 +548,125 @@ func TestRenderSnippetWithoutCacheQuotesMetacharacterPath(t *testing.T) {
 		t.Fatalf("snippet missing quoted gh command %q\ngot:\n%s", wantGH, snip)
 	}
 }
+
+func TestBuildSkipsSymlinksInCodeCache(t *testing.T) {
+	outsideDir := t.TempDir()
+	outsideTarget := filepath.Join(outsideDir, "outside.txt")
+	const secret = "outside-only-sentinel-bytes\n"
+	mustWrite(t, outsideTarget, secret)
+
+	modes := []codecache.Mode{codecache.ModeFull, codecache.ModeCited}
+	for _, mode := range modes {
+		t.Run(string(mode), func(t *testing.T) {
+			baseDir := t.TempDir()
+			cacheDir := filepath.Join(baseDir, "cache")
+			outDir := filepath.Join(baseDir, "out")
+
+			mustWrite(t, filepath.Join(cacheDir, "lib", "app.dart"), "line1\nline2\nline3\n")
+			mustWrite(t, filepath.Join(cacheDir, "lib", "constants.dart"), "const a = 1;\n")
+			if err := os.Symlink(outsideTarget, filepath.Join(cacheDir, "lib", "leak.dart")); err != nil {
+				t.Skipf("symlinks unsupported in test environment: %v", err)
+			}
+			if err := os.Symlink(filepath.Join(outsideDir, "missing.txt"), filepath.Join(cacheDir, "lib", "dangling.dart")); err != nil {
+				t.Fatalf("symlink dangling.dart: %v", err)
+			}
+			if err := os.Symlink(outsideDir, filepath.Join(cacheDir, "dirlink")); err != nil {
+				t.Fatalf("symlink dirlink: %v", err)
+			}
+
+			archive := &schema.Archive{
+				Manifest: schema.Manifest{
+					SchemaVersion: 1,
+					Owner:         "sindresorhus",
+					Repo:          "awesome",
+					Title:         "sindresorhus/awesome",
+					DeepWikiURL:   "https://deepwiki.com/sindresorhus/awesome",
+					GitHubURL:     "https://github.com/sindresorhus/awesome",
+					CommitHash:    "c4919d35a1b2c3d4e5f60718293a4b5c6d7e8f90",
+					TOC: []schema.TocNode{
+						{ID: "1", Title: "Overview", Slug: "1-overview", File: "articles/1-overview.md"},
+					},
+				},
+				Articles: map[string]string{
+					"1-overview": "# Overview\n\n" +
+						"Regular: [lib/app.dart:1-2]() and [lib/leak.dart:1-2]() and [dirlink/outside.txt:1-2]().\n",
+				},
+			}
+			cache := &codecache.Result{
+				Mode:       mode,
+				CommitHash: archive.Manifest.CommitHash,
+				CacheDir:   cacheDir,
+				CitedFiles: map[string]bool{
+					"lib/app.dart":        true,
+					"lib/leak.dart":       true,
+					"dirlink/outside.txt": true,
+				},
+				AllFiles: []string{
+					"dirlink/outside.txt",
+					"lib/app.dart",
+					"lib/constants.dart",
+					"lib/dangling.dart",
+					"lib/leak.dart",
+				},
+			}
+
+			sum, err := Build(context.Background(), Options{
+				Archive: archive,
+				Cache:   cache,
+				OutDir:  outDir,
+			})
+			if err != nil {
+				t.Fatalf("Build(%s) failed: %v", mode, err)
+			}
+
+			wantCopied := 1
+			if mode == codecache.ModeFull {
+				wantCopied = 2
+			}
+			if sum.CachedFileCount != wantCopied {
+				t.Fatalf("CachedFileCount = %d, want %d", sum.CachedFileCount, wantCopied)
+			}
+
+			if got := mustRead(t, filepath.Join(outDir, "code", "lib", "app.dart")); !strings.Contains(got, "line1") {
+				t.Fatalf("regular file lib/app.dart not copied properly: %q", got)
+			}
+			if mode == codecache.ModeFull {
+				if got := mustRead(t, filepath.Join(outDir, "code", "lib", "constants.dart")); !strings.Contains(got, "const a = 1;") {
+					t.Fatalf("regular file lib/constants.dart not copied properly: %q", got)
+				}
+			}
+
+			for _, rel := range []string{"lib/leak.dart", "lib/dangling.dart", "dirlink/outside.txt"} {
+				if _, err := os.Lstat(filepath.Join(outDir, "code", filepath.FromSlash(rel))); !os.IsNotExist(err) {
+					t.Fatalf("symlink path %q should not be copied into code/: lstat err = %v", rel, err)
+				}
+			}
+
+			codeIdx := mustRead(t, filepath.Join(outDir, "code-index.txt"))
+			for _, forbidden := range []string{"leak.dart", "dangling.dart", "outside.txt"} {
+				if strings.Contains(codeIdx, forbidden) {
+					t.Fatalf("code-index.txt must not list %q:\n%s", forbidden, codeIdx)
+				}
+			}
+
+			if err := filepath.WalkDir(outDir, func(p string, d os.DirEntry, walkErr error) error {
+				if walkErr != nil {
+					return walkErr
+				}
+				if d.IsDir() {
+					return nil
+				}
+				data, rerr := os.ReadFile(p)
+				if rerr != nil {
+					return rerr
+				}
+				if strings.Contains(string(data), strings.TrimSpace(secret)) {
+					t.Errorf("outside target bytes leaked into generated file %s", p)
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("walk outDir: %v", err)
+			}
+		})
+	}
+}

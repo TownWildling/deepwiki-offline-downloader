@@ -362,3 +362,95 @@ func TestEnsureReplacesMetadataSymlinkWithoutFollowing(t *testing.T) {
 		})
 	}
 }
+
+func TestEnsureSkipsSymlinksInWorktree(t *testing.T) {
+	outsideDir := t.TempDir()
+	outsideTarget := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideTarget, []byte("outside secret content\n"), 0o644); err != nil {
+		t.Fatalf("write outside target: %v", err)
+	}
+
+	repoDir := filepath.Join(t.TempDir(), "sindresorhus-awesome")
+	if err := os.MkdirAll(filepath.Join(repoDir, "lib"), 0o755); err != nil {
+		t.Fatalf("mkdir lib: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoDir, "sub"), 0o755); err != nil {
+		t.Fatalf("mkdir sub: %v", err)
+	}
+	runTestGit(t, repoDir, "init")
+	runTestGit(t, repoDir, "config", "user.email", "test@example.com")
+	runTestGit(t, repoDir, "config", "user.name", "Test User")
+	runTestGit(t, repoDir, "config", "uploadpack.allowFilter", "true")
+
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# sindresorhus/awesome\n"), 0o644); err != nil {
+		t.Fatalf("write README.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "lib", "app.dart"), []byte("void main() {}\n"), 0o644); err != nil {
+		t.Fatalf("write lib/app.dart: %v", err)
+	}
+	if err := os.Symlink(outsideTarget, filepath.Join(repoDir, "leak.txt")); err != nil {
+		t.Skipf("symlinks unsupported in test environment: %v", err)
+	}
+	if err := os.Symlink(outsideTarget, filepath.Join(repoDir, "sub", "nested_leak.txt")); err != nil {
+		t.Fatalf("symlink nested_leak.txt: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(outsideDir, "does-not-exist.txt"), filepath.Join(repoDir, "dangling.txt")); err != nil {
+		t.Fatalf("symlink dangling.txt: %v", err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(repoDir, "dirlink")); err != nil {
+		t.Fatalf("symlink dirlink: %v", err)
+	}
+
+	runTestGit(t, repoDir, "add", ".")
+	runTestGit(t, repoDir, "commit", "-m", "add files and symlinks")
+	sha := strings.TrimSpace(runTestGit(t, repoDir, "rev-parse", "HEAD"))
+	repoURL := "file://" + filepath.ToSlash(repoDir)
+
+	cases := []struct {
+		name     string
+		mode     Mode
+		wantAll  []string
+	}{
+		{
+			name:    "full-code",
+			mode:    ModeFull,
+			wantAll: []string{"README.md", "lib/app.dart"},
+		},
+		{
+			name:    "cited-code",
+			mode:    ModeCited,
+			wantAll: []string{"lib/app.dart"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cacheRoot := t.TempDir()
+			res, err := Ensure(context.Background(), Options{
+				GitHubURL:  repoURL,
+				CommitHash: sha,
+				CacheRoot:  cacheRoot,
+				Mode:       tc.mode,
+				CitedFiles: []string{"lib/app.dart", "leak.txt", "dirlink/secret.txt"},
+			})
+			if err != nil {
+				t.Fatalf("Ensure(%s) error: %v", tc.mode, err)
+			}
+			if !reflect.DeepEqual(res.AllFiles, tc.wantAll) {
+				t.Fatalf("AllFiles = %v, want %v", res.AllFiles, tc.wantAll)
+			}
+			if !res.CitedFiles["lib/app.dart"] {
+				t.Fatalf("expected lib/app.dart in CitedFiles: %+v", res.CitedFiles)
+			}
+			for _, forbidden := range []string{"leak.txt", "sub/nested_leak.txt", "dangling.txt", "dirlink", "dirlink/secret.txt"} {
+				if res.CitedFiles[forbidden] {
+					t.Fatalf("symlink path %q must not appear in CitedFiles", forbidden)
+				}
+			}
+			wantMissing := []string{"dirlink/secret.txt", "leak.txt"}
+			if !reflect.DeepEqual(res.MissingCited, wantMissing) {
+				t.Fatalf("MissingCited = %v, want %v", res.MissingCited, wantMissing)
+			}
+		})
+	}
+}
