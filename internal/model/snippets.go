@@ -171,22 +171,17 @@ func renderSnippetMissing(manifest schema.Manifest, s citation.SnippetKey) strin
 func renderSnippetWithoutCache(manifest schema.Manifest, s citation.SnippetKey) string {
 	startStr := strconv.Itoa(s.StartLine)
 	endStr := strconv.Itoa(s.EndLine)
+	endpoint := "repos/" + manifest.Owner + "/" + manifest.Repo + "/contents/" + s.Path + "?ref=" + manifest.CommitHash
+	quotedEndpoint := schema.ShellQuote(endpoint)
+	quotedSed := schema.ShellQuote(startStr + "," + endStr + "p")
 	var b strings.Builder
-	b.Grow(len(s.Path)*3 + len(manifest.CommitHash)*2 + 256)
+	b.Grow(len(s.Path)*3 + len(manifest.CommitHash)*2 + len(quotedEndpoint) + 256)
 	writeSnippetHeader(&b, manifest, s, startStr, endStr)
-	b.WriteString("Local code cache is absent for this build. Fetch these lines with the GitHub CLI:\n\n```bash\ngh api repos/")
-	b.WriteString(manifest.Owner)
-	b.WriteByte('/')
-	b.WriteString(manifest.Repo)
-	b.WriteString("/contents/")
-	b.WriteString(s.Path)
-	b.WriteString("?ref=")
-	b.WriteString(manifest.CommitHash)
-	b.WriteString(" --jq .content | base64 -d | sed -n '")
-	b.WriteString(startStr)
-	b.WriteByte(',')
-	b.WriteString(endStr)
-	b.WriteString("p'\n```\n")
+	b.WriteString("Local code cache is absent for this build. Fetch these lines with the GitHub CLI:\n\n```bash\ngh api ")
+	b.WriteString(quotedEndpoint)
+	b.WriteString(" --jq .content | base64 -d | sed -n ")
+	b.WriteString(quotedSed)
+	b.WriteString("\n```\n")
 	return b.String()
 }
 

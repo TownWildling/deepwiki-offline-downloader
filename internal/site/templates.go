@@ -71,6 +71,7 @@ type codePageData struct {
 	CitedFilesCount  int
 	CachedCitedCount int
 	MissingCited     []string
+	CloneCmd         string
 }
 
 type redirectPageData struct {
@@ -337,7 +338,7 @@ const codeHTMLTemplate = `<!DOCTYPE html>
         <h2>Clone repository</h2>
         <p>Inspect all repository files at commit <code>{{.CommitHash}}</code> using the GitHub CLI (<code>gh</code>):</p>
         <div class="dw-gh-block">
-          <pre class="dw-gh-cmd" id="dw-gh-clone-cmd">gh repo clone {{.Owner}}/{{.Repo}} &amp;&amp; cd {{.Repo}} &amp;&amp; git checkout {{.CommitHash}}</pre>
+          <pre class="dw-gh-cmd" id="dw-gh-clone-cmd">{{.CloneCmd}}</pre>
           <button type="button" class="dw-copy-btn" data-copy-target="dw-gh-clone-cmd">Copy</button>
         </div>
         {{- if .CitedFilesCount}}

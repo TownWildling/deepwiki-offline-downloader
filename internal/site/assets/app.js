@@ -425,11 +425,18 @@
     });
   }
 
+  function shellQuote(value) {
+    return "'" + String(value).replace(/'/g, "'\\''") + "'";
+  }
+
   function buildGHCommand(relPath, startLine, endLine) {
-    var cmd = 'gh api repos/' + repoOwner + '/' + repoName + '/contents/' + relPath + '?ref=' + commitHash + ' -q .content | base64 -d';
-    if (startLine > 0) {
-      var end = endLine >= startLine ? endLine : startLine;
-      cmd += " | sed -n '" + startLine + ',' + end + "p'";
+    var endpoint = 'repos/' + repoOwner + '/' + repoName + '/contents/' + relPath + '?ref=' + commitHash;
+    var cmd = 'gh api ' + shellQuote(endpoint) + ' -q .content | base64 -d';
+    var start = parseInt(startLine, 10);
+    if (start > 0) {
+      var end = parseInt(endLine, 10);
+      if (!(end >= start)) end = start;
+      cmd += ' | sed -n ' + shellQuote(start + ',' + end + 'p');
     }
     return cmd;
   }

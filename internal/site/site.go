@@ -373,6 +373,9 @@ func Build(ctx context.Context, opts Options) error {
 		CitedFilesCount:  len(citedFiles),
 		CachedCitedCount: cachedCitedCount,
 		MissingCited:     missingCited,
+		CloneCmd: "gh repo clone " + schema.ShellQuote(manifest.Owner+"/"+manifest.Repo) +
+			" && cd -- " + schema.ShellQuote(manifest.Repo) +
+			" && git checkout " + schema.ShellQuote(manifest.CommitHash),
 	}
 	if err := renderToFile(filepath.Join(opts.OutDir, "code", "index.html"), codeTmpl, codeData); err != nil {
 		return fmt.Errorf("site: write code/index.html: %w", err)

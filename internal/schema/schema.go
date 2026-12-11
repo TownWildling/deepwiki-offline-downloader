@@ -10,8 +10,15 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
+)
+
+var (
+	validOwnerRe      = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?$`)
+	validRepoRe       = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+	validCommitHashRe = regexp.MustCompile(`^[0-9a-fA-F]{4,64}$`)
 )
 
 // Manifest describes the canonical v1 archive manifest.json schema.
@@ -207,6 +214,15 @@ func (m *Manifest) Validate() error {
 			return fmt.Errorf("manifest missing required field %q", f.name)
 		}
 	}
+	if !validOwnerRe.MatchString(m.Owner) {
+		return fmt.Errorf("manifest has invalid owner %q", m.Owner)
+	}
+	if !validRepoRe.MatchString(m.Repo) || m.Repo == "." || m.Repo == ".." {
+		return fmt.Errorf("manifest has invalid repo %q", m.Repo)
+	}
+	if !validCommitHashRe.MatchString(m.CommitHash) {
+		return fmt.Errorf("manifest has invalid commit_hash %q", m.CommitHash)
+	}
 	if len(m.TOC) == 0 {
 		return errors.New("manifest toc must not be empty")
 	}
@@ -250,6 +266,11 @@ func CleanRel(raw string) (string, error) {
 		return "", errors.New("path escapes root")
 	}
 	return cleaned, nil
+}
+
+// ShellQuote wraps s in POSIX single quotes, escaping embedded single quotes.
+func ShellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // ShortCommit returns an 8-character prefix of a commit hash for display.
