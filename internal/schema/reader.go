@@ -103,11 +103,15 @@ func walkDirSubtree(ctx context.Context, root, subdir string, fn func(rel string
 		if err != nil {
 			return err
 		}
+		cleaned, err := CleanRel(filepath.ToSlash(rel))
+		if err != nil {
+			return nil
+		}
 		data, err := os.ReadFile(p)
 		if err != nil {
-			return fmt.Errorf("read %s: %w", rel, err)
+			return fmt.Errorf("read %s: %w", cleaned, err)
 		}
-		fn(filepath.ToSlash(rel), data)
+		fn(cleaned, data)
 		return nil
 	})
 }

@@ -265,6 +265,11 @@ func CleanRel(raw string) (string, error) {
 	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
 		return "", errors.New("path escapes root")
 	}
+	for _, seg := range strings.Split(cleaned, "/") {
+		if strings.TrimRight(seg, ". ") == "" {
+			return "", errors.New("path contains invalid segment")
+		}
+	}
 	return cleaned, nil
 }
 
