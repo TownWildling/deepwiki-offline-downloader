@@ -704,3 +704,77 @@ func TestBuildRejectsDotSpaceAssetSegments(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildPreservesEmbeddedAssetsOnArchiveCollision(t *testing.T) {
+	outDir := t.TempDir()
+	arch := makeTestArchive()
+
+	marker := []byte("archive-marker-content")
+	for _, colliding := range []string{
+		"assets/app.js",
+		"app.js",
+		"assets/App.js",
+		"assets/mermaid.min.js",
+		"mermaid.min.js",
+		"assets/style.css",
+		"style.css",
+		"assets/fonts/Geist-Variable.woff2",
+		"fonts/Geist-Variable.woff2",
+	} {
+		arch.Assets[colliding] = marker
+	}
+
+	allowed := map[string][]byte{
+		"assets/arch.png":        []byte("fake-png-bytes"),
+		"assets/app-diagram.png": []byte("app-diagram-bytes"),
+		"assets/style-guide.png": []byte("style-guide-bytes"),
+		"assets/sub/app.js":      []byte("nested-app-marker"),
+	}
+	for p, data := range allowed {
+		arch.Assets[p] = data
+	}
+
+	if err := Build(context.Background(), Options{
+		Archive: arch,
+		OutDir:  outDir,
+	}); err != nil {
+		t.Fatalf("Build failed: %v", err)
+	}
+
+	chromaCSS, err := highlight.GenerateChromaCSS()
+	if err != nil {
+		t.Fatalf("GenerateChromaCSS: %v", err)
+	}
+	for _, rel := range []string{
+		"assets/app.js",
+		"assets/mermaid.min.js",
+		"assets/style.css",
+		"assets/fonts/Geist-Variable.woff2",
+	} {
+		want, err := embeddedAssets.ReadFile(rel)
+		if err != nil {
+			t.Fatalf("read embedded %s: %v", rel, err)
+		}
+		if rel == "assets/style.css" && chromaCSS != "" {
+			want = append(append(want, '\n'), chromaCSS...)
+		}
+		got, err := os.ReadFile(filepath.Join(outDir, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatalf("read output %s: %v", rel, err)
+		}
+		if string(got) != string(want) {
+			t.Errorf("embedded asset %s was overwritten by archive asset (got %d bytes, want %d bytes)", rel, len(got), len(want))
+		}
+	}
+
+	for rel, want := range allowed {
+		got, err := os.ReadFile(filepath.Join(outDir, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Errorf("ordinary archive asset %s missing: %v", rel, err)
+			continue
+		}
+		if string(got) != string(want) {
+			t.Errorf("ordinary archive asset %s = %q, want %q", rel, string(got), string(want))
+		}
+	}
+}
