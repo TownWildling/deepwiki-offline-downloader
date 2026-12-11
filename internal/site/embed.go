@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"unicode"
 )
 
 //go:embed assets
@@ -19,7 +20,22 @@ var (
 	embeddedAssetPathErr   error
 )
 
-// embeddedAssetSet returns the lowercase slash-separated set of all file paths
+// canonicalAssetPath normalizes a slash-separated asset path to the form
+// Windows and case-insensitive APFS equate: trailing Win32 dots and spaces
+// are stripped per segment, and runes are case-folded via ToLower(ToUpper(r))
+// so Unicode pairs such as U+017F ('\u017f' -> 's') and U+0131 ('\u0131' -> 'i') match.
+func canonicalAssetPath(rel string) string {
+	segs := strings.Split(rel, "/")
+	for i, seg := range segs {
+		seg = strings.TrimRight(seg, ". ")
+		segs[i] = strings.Map(func(r rune) rune {
+			return unicode.ToLower(unicode.ToUpper(r))
+		}, seg)
+	}
+	return strings.Join(segs, "/")
+}
+
+// embeddedAssetSet returns the canonical slash-separated set of all file paths
 // owned by embeddedAssets (e.g. "assets/app.js", "assets/style.css").
 func embeddedAssetSet() (map[string]struct{}, error) {
 	embeddedAssetPathsOnce.Do(func() {
@@ -29,7 +45,7 @@ func embeddedAssetSet() (map[string]struct{}, error) {
 				return err
 			}
 			if !d.IsDir() {
-				set[strings.ToLower(p)] = struct{}{}
+				set[canonicalAssetPath(p)] = struct{}{}
 			}
 			return nil
 		})
@@ -39,15 +55,15 @@ func embeddedAssetSet() (map[string]struct{}, error) {
 }
 
 // isEmbeddedAssetCollision reports whether an output-relative slash path under
-// assets/ collides with an embedded asset file (exact match, case-insensitive
-// match for Windows/macOS, or a path beneath an embedded file).
+// assets/ collides with an embedded asset file after Windows and APFS name
+// canonicalization, or nests beneath an embedded file.
 func isEmbeddedAssetCollision(rel string, reserved map[string]struct{}) bool {
-	lower := strings.ToLower(rel)
-	if _, ok := reserved[lower]; ok {
+	canon := canonicalAssetPath(rel)
+	if _, ok := reserved[canon]; ok {
 		return true
 	}
 	for p := range reserved {
-		if strings.HasPrefix(lower, p+"/") {
+		if strings.HasPrefix(canon, p+"/") {
 			return true
 		}
 	}
