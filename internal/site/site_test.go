@@ -1021,7 +1021,7 @@ func TestRenderArticleMarkdownFailsWhenNonceReadFails(t *testing.T) {
 func TestBuildMermaidUsesStrictSecurityLevel(t *testing.T) {
 	nodePath, err := exec.LookPath("node")
 	if err != nil {
-		t.Skip("node not available")
+		t.Fatalf("node is required to verify Mermaid securityLevel: %v", err)
 	}
 
 	outDir := t.TempDir()
