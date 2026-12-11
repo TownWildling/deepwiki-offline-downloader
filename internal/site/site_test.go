@@ -922,3 +922,32 @@ func TestBuildSanitizesArticleMarkdownHTML(t *testing.T) {
 		t.Errorf("footer missing Relevant source files details/summary block")
 	}
 }
+
+func TestBuildMermaidUsesStrictSecurityLevel(t *testing.T) {
+	outDir := t.TempDir()
+	if err := Build(context.Background(), Options{
+		Archive: makeTestArchive(),
+		OutDir:  outDir,
+	}); err != nil {
+		t.Fatalf("Build failed: %v", err)
+	}
+
+	appJS := readFileString(t, filepath.Join(outDir, "assets", "app.js"))
+	if !strings.Contains(appJS, "securityLevel: 'strict'") {
+		t.Errorf("generated app.js must initialize Mermaid with securityLevel: 'strict'")
+	}
+	if strings.Contains(appJS, "securityLevel: 'loose'") {
+		t.Errorf("generated app.js must not initialize Mermaid with securityLevel: 'loose'")
+	}
+
+	overviewHTML := readFileString(t, filepath.Join(outDir, "wiki", "1-overview", "index.html"))
+	for _, want := range []string{
+		`<div class="dw-diagram"`,
+		`<div class="dw-diagram-canvas"></div>`,
+		`<script type="text/plain" class="dw-mermaid-src">flowchart TD`,
+	} {
+		if !strings.Contains(overviewHTML, want) {
+			t.Errorf("overview page missing expected Mermaid SVG container markup %q", want)
+		}
+	}
+}
