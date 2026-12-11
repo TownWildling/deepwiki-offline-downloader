@@ -914,4 +914,157 @@ func TestLoadArchiveDirectoryDoesNotFollowSymlinks(t *testing.T) {
 			t.Fatalf("regular article 1-overview was not loaded")
 		}
 	})
+
+	t.Run("rejects in-root symlink article file", func(t *testing.T) {
+		dir := t.TempDir()
+		m := sampleManifest()
+		writeDirArchive(t, dir, sampleArchiveFiles(t, m))
+
+		realPath := filepath.Join(dir, "articles", "real.md")
+		if err := os.WriteFile(realPath, []byte(secretText), 0o644); err != nil {
+			t.Fatalf("write in-root target: %v", err)
+		}
+		articlePath := filepath.Join(dir, "articles", "1-overview.md")
+		if err := os.Remove(articlePath); err != nil {
+			t.Fatalf("remove article: %v", err)
+		}
+		if err := os.Symlink("real.md", articlePath); err != nil {
+			t.Fatalf("symlink article: %v", err)
+		}
+
+		arch, err := LoadArchive(context.Background(), dir)
+		assertNoSecret(t, arch)
+		if err == nil {
+			t.Fatalf("LoadArchive succeeded for in-root symlink article, want error")
+		}
+	})
+
+	t.Run("rejects in-root symlink intermediate directory", func(t *testing.T) {
+		dir := t.TempDir()
+		m := sampleManifest()
+		m.TOC = []TocNode{
+			{ID: "1", Title: "Overview", Slug: "1-overview", File: "articles/1-overview.md", Children: []TocNode{}},
+		}
+		files := sampleArchiveFiles(t, m)
+		for k := range files {
+			if strings.HasPrefix(k, "articles/") {
+				delete(files, k)
+			}
+		}
+		files["elsewhere/1-overview.md"] = []byte(secretText)
+		writeDirArchive(t, dir, files)
+
+		if err := os.Symlink("elsewhere", filepath.Join(dir, "articles")); err != nil {
+			t.Fatalf("symlink articles dir: %v", err)
+		}
+
+		arch, err := LoadArchive(context.Background(), dir)
+		assertNoSecret(t, arch)
+		if err == nil {
+			t.Fatalf("LoadArchive succeeded for in-root symlink articles dir, want error")
+		}
+	})
+}
+
+func TestNoFollowDirRejectsSymlinksOnOpen(t *testing.T) {
+	t.Run("rejects replaced final component symlink even for same inode", func(t *testing.T) {
+		root := t.TempDir()
+		articlesDir := filepath.Join(root, "articles")
+		if err := os.MkdirAll(articlesDir, 0o755); err != nil {
+			t.Fatalf("mkdir articles: %v", err)
+		}
+		realPath := filepath.Join(articlesDir, "real.md")
+		pagePath := filepath.Join(articlesDir, "page.md")
+		if err := os.WriteFile(realPath, []byte("TARGET_BYTES"), 0o644); err != nil {
+			t.Fatalf("write real.md: %v", err)
+		}
+		if err := os.Link(realPath, pagePath); err != nil {
+			t.Fatalf("hardlink page.md: %v", err)
+		}
+
+		d, err := openNoFollowDir(root)
+		if err != nil {
+			t.Fatalf("openNoFollowDir: %v", err)
+		}
+		defer d.Close()
+
+		got, err := d.readRegularFile("articles/page.md")
+		if err != nil {
+			t.Fatalf("readRegularFile(regular) error: %v", err)
+		}
+		if string(got) != "TARGET_BYTES" {
+			t.Fatalf("readRegularFile(regular) = %q, want %q", string(got), "TARGET_BYTES")
+		}
+
+		if err := os.Remove(pagePath); err != nil {
+			t.Fatalf("remove page.md: %v", err)
+		}
+		if err := os.Symlink("real.md", pagePath); err != nil {
+			t.Fatalf("symlink page.md: %v", err)
+		}
+
+		got, err = d.readRegularFile("articles/page.md")
+		if !errors.Is(err, errNotRegularFile) {
+			t.Fatalf("readRegularFile(symlink) err = %v, want errNotRegularFile", err)
+		}
+		if len(got) != 0 {
+			t.Fatalf("readRegularFile(symlink) returned %q, want empty", string(got))
+		}
+	})
+
+	t.Run("rejects intermediate symlink directory component", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root, "elsewhere", "nested"), 0o755); err != nil {
+			t.Fatalf("mkdir elsewhere: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "elsewhere", "nested", "page.md"), []byte("INTERMEDIATE_SECRET"), 0o644); err != nil {
+			t.Fatalf("write target: %v", err)
+		}
+		if err := os.Symlink("elsewhere", filepath.Join(root, "articles")); err != nil {
+			t.Fatalf("symlink articles: %v", err)
+		}
+
+		d, err := openNoFollowDir(root)
+		if err != nil {
+			t.Fatalf("openNoFollowDir: %v", err)
+		}
+		defer d.Close()
+
+		got, err := d.readRegularFile("articles/nested/page.md")
+		if !errors.Is(err, errNotRegularFile) {
+			t.Fatalf("readRegularFile(intermediate symlink) err = %v, want errNotRegularFile", err)
+		}
+		if len(got) != 0 {
+			t.Fatalf("readRegularFile(intermediate symlink) returned %q, want empty", string(got))
+		}
+	})
+
+	t.Run("walkSubtree skips in-root symlinked top-level directory", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root, "elsewhere"), 0o755); err != nil {
+			t.Fatalf("mkdir elsewhere: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "elsewhere", "secret.png"), []byte("SECRET_ASSET"), 0o644); err != nil {
+			t.Fatalf("write secret.png: %v", err)
+		}
+		if err := os.Symlink("elsewhere", filepath.Join(root, "assets")); err != nil {
+			t.Fatalf("symlink assets: %v", err)
+		}
+
+		d, err := openNoFollowDir(root)
+		if err != nil {
+			t.Fatalf("openNoFollowDir: %v", err)
+		}
+		defer d.Close()
+
+		called := false
+		if err := d.walkSubtree(context.Background(), "assets", func(rel string, data []byte) {
+			called = true
+		}); err != nil {
+			t.Fatalf("walkSubtree error: %v", err)
+		}
+		if called {
+			t.Fatalf("walkSubtree visited files through symlinked assets directory")
+		}
+	})
 }
