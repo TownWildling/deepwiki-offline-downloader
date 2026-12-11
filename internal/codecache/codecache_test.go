@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -276,7 +277,10 @@ func initTestRepoWithSymlink(t *testing.T, linkName, linkTarget string) (repoURL
 		t.Fatalf("write README.md: %v", err)
 	}
 	if err := os.Symlink(linkTarget, filepath.Join(dir, linkName)); err != nil {
-		t.Skipf("symlinks unsupported in test environment: %v", err)
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks unsupported in test environment: %v", err)
+		}
+		t.Fatalf("symlink %s: %v", linkName, err)
 	}
 
 	runTestGit(t, dir, "add", ".")
@@ -410,6 +414,7 @@ func TestEnsureSkipsSymlinksInWorktree(t *testing.T) {
 		t.Fatalf("mkdir sub: %v", err)
 	}
 	runTestGit(t, repoDir, "init")
+	runTestGit(t, repoDir, "config", "core.symlinks", "true")
 	runTestGit(t, repoDir, "config", "user.email", "test@example.com")
 	runTestGit(t, repoDir, "config", "user.name", "Test User")
 	runTestGit(t, repoDir, "config", "uploadpack.allowFilter", "true")
@@ -421,7 +426,10 @@ func TestEnsureSkipsSymlinksInWorktree(t *testing.T) {
 		t.Fatalf("write lib/app.dart: %v", err)
 	}
 	if err := os.Symlink(outsideTarget, filepath.Join(repoDir, "leak.txt")); err != nil {
-		t.Skipf("symlinks unsupported in test environment: %v", err)
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks unsupported in test environment: %v", err)
+		}
+		t.Fatalf("symlink leak.txt: %v", err)
 	}
 	if err := os.Symlink(outsideTarget, filepath.Join(repoDir, "sub", "nested_leak.txt")); err != nil {
 		t.Fatalf("symlink nested_leak.txt: %v", err)
@@ -432,26 +440,41 @@ func TestEnsureSkipsSymlinksInWorktree(t *testing.T) {
 	if err := os.Symlink(outsideDir, filepath.Join(repoDir, "dirlink")); err != nil {
 		t.Fatalf("symlink dirlink: %v", err)
 	}
+	if err := os.Symlink(filepath.Join("lib", "app.dart"), filepath.Join(repoDir, "intlink.dart")); err != nil {
+		t.Fatalf("symlink intlink.dart: %v", err)
+	}
+	if err := os.Symlink("lib", filepath.Join(repoDir, "intdir")); err != nil {
+		t.Fatalf("symlink intdir: %v", err)
+	}
 
 	runTestGit(t, repoDir, "add", ".")
+	for _, link := range []string{"leak.txt", "sub/nested_leak.txt", "dangling.txt", "dirlink", "intlink.dart", "intdir"} {
+		entry := strings.TrimSpace(runTestGit(t, repoDir, "ls-files", "-s", "--", link))
+		if !strings.HasPrefix(entry, "120000 ") {
+			t.Fatalf("git index entry for %s = %q, want mode 120000 symlink", link, entry)
+		}
+	}
 	runTestGit(t, repoDir, "commit", "-m", "add files and symlinks")
 	sha := strings.TrimSpace(runTestGit(t, repoDir, "rev-parse", "HEAD"))
 	repoURL := "file://" + filepath.ToSlash(repoDir)
 
 	cases := []struct {
-		name     string
-		mode     Mode
-		wantAll  []string
+		name           string
+		mode           Mode
+		wantAll        []string
+		wantSymlinks   []string
 	}{
 		{
-			name:    "full-code",
-			mode:    ModeFull,
-			wantAll: []string{"README.md", "lib/app.dart"},
+			name:         "full-code",
+			mode:         ModeFull,
+			wantAll:      []string{"README.md", "lib/app.dart"},
+			wantSymlinks: []string{"leak.txt", "sub/nested_leak.txt", "dangling.txt", "dirlink", "intlink.dart", "intdir"},
 		},
 		{
-			name:    "cited-code",
-			mode:    ModeCited,
-			wantAll: []string{"lib/app.dart"},
+			name:         "cited-code",
+			mode:         ModeCited,
+			wantAll:      []string{"lib/app.dart"},
+			wantSymlinks: []string{"leak.txt", "intlink.dart"},
 		},
 	}
 
@@ -463,10 +486,19 @@ func TestEnsureSkipsSymlinksInWorktree(t *testing.T) {
 				CommitHash: sha,
 				CacheRoot:  cacheRoot,
 				Mode:       tc.mode,
-				CitedFiles: []string{"lib/app.dart", "leak.txt", "dirlink/secret.txt"},
+				CitedFiles: []string{"lib/app.dart", "leak.txt", "dirlink/secret.txt", "intlink.dart", "intdir/app.dart"},
 			})
 			if err != nil {
 				t.Fatalf("Ensure(%s) error: %v", tc.mode, err)
+			}
+			for _, link := range tc.wantSymlinks {
+				info, err := os.Lstat(filepath.Join(res.CacheDir, filepath.FromSlash(link)))
+				if err != nil {
+					t.Fatalf("lstat checked-out symlink %s: %v", link, err)
+				}
+				if info.Mode()&os.ModeSymlink == 0 {
+					t.Fatalf("checked-out %s mode = %v, want symlink", link, info.Mode())
+				}
 			}
 			if !reflect.DeepEqual(res.AllFiles, tc.wantAll) {
 				t.Fatalf("AllFiles = %v, want %v", res.AllFiles, tc.wantAll)
@@ -474,15 +506,152 @@ func TestEnsureSkipsSymlinksInWorktree(t *testing.T) {
 			if !res.CitedFiles["lib/app.dart"] {
 				t.Fatalf("expected lib/app.dart in CitedFiles: %+v", res.CitedFiles)
 			}
-			for _, forbidden := range []string{"leak.txt", "sub/nested_leak.txt", "dangling.txt", "dirlink", "dirlink/secret.txt"} {
+			for _, forbidden := range []string{"leak.txt", "sub/nested_leak.txt", "dangling.txt", "dirlink", "dirlink/secret.txt", "intlink.dart", "intdir", "intdir/app.dart"} {
 				if res.CitedFiles[forbidden] {
 					t.Fatalf("symlink path %q must not appear in CitedFiles", forbidden)
 				}
 			}
-			wantMissing := []string{"dirlink/secret.txt", "leak.txt"}
+			wantMissing := []string{"dirlink/secret.txt", "intdir/app.dart", "intlink.dart", "leak.txt"}
 			if !reflect.DeepEqual(res.MissingCited, wantMissing) {
 				t.Fatalf("MissingCited = %v, want %v", res.MissingCited, wantMissing)
 			}
 		})
 	}
+}
+
+func TestEnsureCacheReuseRejectsSymlinks(t *testing.T) {
+	repoDir := filepath.Join(t.TempDir(), "sindresorhus-awesome")
+	if err := os.MkdirAll(filepath.Join(repoDir, "lib"), 0o755); err != nil {
+		t.Fatalf("mkdir lib: %v", err)
+	}
+	runTestGit(t, repoDir, "init")
+	runTestGit(t, repoDir, "config", "core.symlinks", "true")
+	runTestGit(t, repoDir, "config", "user.email", "test@example.com")
+	runTestGit(t, repoDir, "config", "user.name", "Test User")
+	runTestGit(t, repoDir, "config", "uploadpack.allowFilter", "true")
+
+	if err := os.WriteFile(filepath.Join(repoDir, "lib", "app.dart"), []byte("void main() {}\n"), 0o644); err != nil {
+		t.Fatalf("write lib/app.dart: %v", err)
+	}
+	if err := os.Symlink(filepath.Join("lib", "app.dart"), filepath.Join(repoDir, "intlink.dart")); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks unsupported in test environment: %v", err)
+		}
+		t.Fatalf("symlink intlink.dart: %v", err)
+	}
+	if err := os.Symlink("lib", filepath.Join(repoDir, "intdir")); err != nil {
+		t.Fatalf("symlink intdir: %v", err)
+	}
+	runTestGit(t, repoDir, "add", ".")
+	runTestGit(t, repoDir, "commit", "-m", "add regular file and in-root symlinks")
+	sha := strings.TrimSpace(runTestGit(t, repoDir, "rev-parse", "HEAD"))
+	repoURL := "file://" + filepath.ToSlash(repoDir)
+
+	t.Run("full cache with symlink in metadata is rebuilt", func(t *testing.T) {
+		for _, reqMode := range []Mode{ModeFull, ModeCited} {
+			t.Run(string(reqMode), func(t *testing.T) {
+				cacheRoot := t.TempDir()
+				res1, err := Ensure(context.Background(), Options{
+					GitHubURL:  repoURL,
+					CommitHash: sha,
+					CacheRoot:  cacheRoot,
+					Mode:       ModeFull,
+				})
+				if err != nil {
+					t.Fatalf("initial Ensure(ModeFull) error: %v", err)
+				}
+
+				marker := filepath.Join(res1.CacheDir, ".git", "reuse-marker")
+				if err := os.WriteFile(marker, []byte("stale"), 0o644); err != nil {
+					t.Fatalf("write reuse marker: %v", err)
+				}
+				// Simulate pre-fix metadata that still listed a symlink in AllFiles.
+				staleMeta := CacheMetadata{
+					CommitHash: sha,
+					Mode:       ModeFull,
+					Complete:   true,
+					AllFiles:   []string{"intlink.dart", "lib/app.dart"},
+				}
+				if err := writeMetadata(res1.CacheDir, staleMeta); err != nil {
+					t.Fatalf("write stale metadata: %v", err)
+				}
+
+				res2, err := Ensure(context.Background(), Options{
+					GitHubURL:  repoURL,
+					CommitHash: sha,
+					CacheRoot:  cacheRoot,
+					Mode:       reqMode,
+					CitedFiles: []string{"lib/app.dart", "intlink.dart"},
+				})
+				if err != nil {
+					t.Fatalf("Ensure(%s) on stale full cache error: %v", reqMode, err)
+				}
+				if _, err := os.Stat(marker); !os.IsNotExist(err) {
+					t.Fatalf("expected stale full cache with symlink in metadata to be rebuilt")
+				}
+				wantAll := []string{"lib/app.dart"}
+				if !reflect.DeepEqual(res2.AllFiles, wantAll) {
+					t.Fatalf("rebuilt AllFiles = %v, want %v", res2.AllFiles, wantAll)
+				}
+				if res2.CitedFiles["intlink.dart"] {
+					t.Fatalf("symlink intlink.dart must not appear in CitedFiles")
+				}
+			})
+		}
+	})
+
+	t.Run("cited cache rejects intermediate symlink directory", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(cacheDir, "lib"), 0o755); err != nil {
+			t.Fatalf("mkdir lib: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(cacheDir, "lib", "app.dart"), []byte("void main() {}\n"), 0o644); err != nil {
+			t.Fatalf("write lib/app.dart: %v", err)
+		}
+		if err := os.Symlink("lib", filepath.Join(cacheDir, "intdir")); err != nil {
+			t.Fatalf("symlink intdir: %v", err)
+		}
+		meta := CacheMetadata{
+			CommitHash: sha,
+			Mode:       ModeCited,
+			Complete:   true,
+			CitedFiles: []string{"lib/app.dart"},
+			AllFiles:   []string{"lib/app.dart"},
+		}
+		if canReuseCache(meta, ModeCited, sha, []string{"lib/app.dart", "intdir/app.dart"}, cacheDir) {
+			t.Fatalf("canReuseCache must reject cited path traversing symlink directory intdir/app.dart")
+		}
+	})
+
+	t.Run("clean full cache with worktree symlinks is reused", func(t *testing.T) {
+		cacheRoot := t.TempDir()
+		res1, err := Ensure(context.Background(), Options{
+			GitHubURL:  repoURL,
+			CommitHash: sha,
+			CacheRoot:  cacheRoot,
+			Mode:       ModeFull,
+		})
+		if err != nil {
+			t.Fatalf("first Ensure(ModeFull) error: %v", err)
+		}
+		marker := filepath.Join(res1.CacheDir, ".git", "reuse-marker")
+		if err := os.WriteFile(marker, []byte("ok"), 0o644); err != nil {
+			t.Fatalf("write reuse marker: %v", err)
+		}
+		res2, err := Ensure(context.Background(), Options{
+			GitHubURL:  repoURL,
+			CommitHash: sha,
+			CacheRoot:  cacheRoot,
+			Mode:       ModeFull,
+		})
+		if err != nil {
+			t.Fatalf("second Ensure(ModeFull) error: %v", err)
+		}
+		if _, err := os.Stat(marker); err != nil {
+			t.Fatalf("expected clean full cache to be reused, marker missing: %v", err)
+		}
+		if !reflect.DeepEqual(res2.AllFiles, []string{"lib/app.dart"}) {
+			t.Fatalf("reused AllFiles = %v, want [lib/app.dart]", res2.AllFiles)
+		}
+	})
 }

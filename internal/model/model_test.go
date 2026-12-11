@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -565,13 +566,22 @@ func TestBuildSkipsSymlinksInCodeCache(t *testing.T) {
 			mustWrite(t, filepath.Join(cacheDir, "lib", "app.dart"), "line1\nline2\nline3\n")
 			mustWrite(t, filepath.Join(cacheDir, "lib", "constants.dart"), "const a = 1;\n")
 			if err := os.Symlink(outsideTarget, filepath.Join(cacheDir, "lib", "leak.dart")); err != nil {
-				t.Skipf("symlinks unsupported in test environment: %v", err)
+				if runtime.GOOS == "windows" {
+					t.Skipf("symlinks unsupported in test environment: %v", err)
+				}
+				t.Fatalf("symlink leak.dart: %v", err)
 			}
 			if err := os.Symlink(filepath.Join(outsideDir, "missing.txt"), filepath.Join(cacheDir, "lib", "dangling.dart")); err != nil {
 				t.Fatalf("symlink dangling.dart: %v", err)
 			}
 			if err := os.Symlink(outsideDir, filepath.Join(cacheDir, "dirlink")); err != nil {
 				t.Fatalf("symlink dirlink: %v", err)
+			}
+			if err := os.Symlink(filepath.Join("lib", "app.dart"), filepath.Join(cacheDir, "intlink.dart")); err != nil {
+				t.Fatalf("symlink intlink.dart: %v", err)
+			}
+			if err := os.Symlink("lib", filepath.Join(cacheDir, "intdir")); err != nil {
+				t.Fatalf("symlink intdir: %v", err)
 			}
 
 			archive := &schema.Archive{
@@ -589,7 +599,7 @@ func TestBuildSkipsSymlinksInCodeCache(t *testing.T) {
 				},
 				Articles: map[string]string{
 					"1-overview": "# Overview\n\n" +
-						"Regular: [lib/app.dart:1-2]() and [lib/leak.dart:1-2]() and [dirlink/outside.txt:1-2]().\n",
+						"Regular: [lib/app.dart:1-2]() and [lib/leak.dart:1-2]() and [dirlink/outside.txt:1-2]() and [intlink.dart:1-2]() and [intdir/app.dart:1-2]().\n",
 				},
 			}
 			cache := &codecache.Result{
@@ -600,9 +610,13 @@ func TestBuildSkipsSymlinksInCodeCache(t *testing.T) {
 					"lib/app.dart":        true,
 					"lib/leak.dart":       true,
 					"dirlink/outside.txt": true,
+					"intlink.dart":        true,
+					"intdir/app.dart":     true,
 				},
 				AllFiles: []string{
 					"dirlink/outside.txt",
+					"intdir/app.dart",
+					"intlink.dart",
 					"lib/app.dart",
 					"lib/constants.dart",
 					"lib/dangling.dart",
@@ -636,14 +650,21 @@ func TestBuildSkipsSymlinksInCodeCache(t *testing.T) {
 				}
 			}
 
-			for _, rel := range []string{"lib/leak.dart", "lib/dangling.dart", "dirlink/outside.txt"} {
+			for _, rel := range []string{"lib/leak.dart", "lib/dangling.dart", "dirlink/outside.txt", "intlink.dart", "intdir/app.dart"} {
 				if _, err := os.Lstat(filepath.Join(outDir, "code", filepath.FromSlash(rel))); !os.IsNotExist(err) {
 					t.Fatalf("symlink path %q should not be copied into code/: lstat err = %v", rel, err)
 				}
 			}
 
+			for _, rel := range []string{"intlink.dart", "intdir/app.dart"} {
+				snip := mustRead(t, filepath.Join(outDir, "snippets", filepath.FromSlash(rel), "L1-L2.md"))
+				if !strings.Contains(snip, "not found") || strings.Contains(snip, "line1") {
+					t.Fatalf("snippet for symlink %q must not embed target bytes:\n%s", rel, snip)
+				}
+			}
+
 			codeIdx := mustRead(t, filepath.Join(outDir, "code-index.txt"))
-			for _, forbidden := range []string{"leak.dart", "dangling.dart", "outside.txt"} {
+			for _, forbidden := range []string{"leak.dart", "dangling.dart", "outside.txt", "intlink.dart", "intdir/app.dart"} {
 				if strings.Contains(codeIdx, forbidden) {
 					t.Fatalf("code-index.txt must not list %q:\n%s", forbidden, codeIdx)
 				}
@@ -668,5 +689,98 @@ func TestBuildSkipsSymlinksInCodeCache(t *testing.T) {
 				t.Fatalf("walk outDir: %v", err)
 			}
 		})
+	}
+}
+
+func TestBuildCodeCacheMarkerWithSkippedSymlinks(t *testing.T) {
+	baseDir := t.TempDir()
+	cacheDir := filepath.Join(baseDir, "cache")
+	outDir := filepath.Join(baseDir, "out")
+
+	mustWrite(t, filepath.Join(cacheDir, "lib", "app.dart"), "line1\nline2\n")
+	if err := os.Symlink(filepath.Join("lib", "app.dart"), filepath.Join(cacheDir, "intlink.dart")); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks unsupported in test environment: %v", err)
+		}
+		t.Fatalf("symlink intlink.dart: %v", err)
+	}
+
+	archive := sampleArchive()
+	cache := &codecache.Result{
+		Mode:       codecache.ModeFull,
+		CommitHash: archive.Manifest.CommitHash,
+		CacheDir:   cacheDir,
+		CitedFiles: map[string]bool{"lib/app.dart": true, "intlink.dart": true},
+		AllFiles:   []string{"intlink.dart", "lib/app.dart"},
+	}
+
+	sum1, err := Build(context.Background(), Options{Archive: archive, Cache: cache, OutDir: outDir})
+	if err != nil {
+		t.Fatalf("first Build failed: %v", err)
+	}
+	if sum1.CachedFileCount != 1 {
+		t.Fatalf("first Build CachedFileCount = %d, want 1", sum1.CachedFileCount)
+	}
+
+	dstApp := filepath.Join(outDir, "code", "lib", "app.dart")
+	mustWrite(t, dstApp, "sentinel")
+
+	sum2, err := Build(context.Background(), Options{Archive: archive, Cache: cache, OutDir: outDir})
+	if err != nil {
+		t.Fatalf("second Build failed: %v", err)
+	}
+	if sum2.CachedFileCount != 1 {
+		t.Fatalf("second Build CachedFileCount = %d, want 1", sum2.CachedFileCount)
+	}
+	if got := mustRead(t, dstApp); got != "sentinel" {
+		t.Fatalf("expected incremental Build to reuse code cache marker when symlinks were skipped, got %q", got)
+	}
+}
+
+func TestBuildCleansLeakedFilesFromStaleCodeCache(t *testing.T) {
+	baseDir := t.TempDir()
+	cacheDir := filepath.Join(baseDir, "cache")
+	outDir := filepath.Join(baseDir, "out")
+
+	mustWrite(t, filepath.Join(cacheDir, "lib", "app.dart"), "line1\nline2\n")
+	if err := os.Symlink(filepath.Join("lib", "app.dart"), filepath.Join(cacheDir, "intlink.dart")); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks unsupported in test environment: %v", err)
+		}
+		t.Fatalf("symlink intlink.dart: %v", err)
+	}
+
+	archive := sampleArchive()
+	cache := &codecache.Result{
+		Mode:       codecache.ModeFull,
+		CommitHash: archive.Manifest.CommitHash,
+		CacheDir:   cacheDir,
+		CitedFiles: map[string]bool{"lib/app.dart": true},
+		AllFiles:   []string{"intlink.dart", "lib/app.dart"},
+	}
+
+	// Simulate an output directory produced by a pre-fix build that leaked intlink.dart
+	// and wrote unversioned markers matching the pre-skip file count.
+	mustWrite(t, filepath.Join(outDir, "code", "lib", "app.dart"), "line1\nline2\n")
+	mustWrite(t, filepath.Join(outDir, "code", "intlink.dart"), "line1\nline2\n")
+	mustWrite(t, filepath.Join(outDir, "code-index.txt"), "code/intlink.dart\ncode/lib/app.dart\n")
+	mustWrite(t, filepath.Join(outDir, "code-tree.txt"), "# tree\n")
+	mustWrite(t, filepath.Join(outDir, "cited-files.txt"), "code/lib/app.dart\n")
+	mustWrite(t, filepath.Join(outDir, "llms.txt"), "# llms\n")
+	mustWrite(t, filepath.Join(outDir, "llms-full.txt"), "# full\n")
+	mustWrite(t, filepath.Join(outDir, "code", codeCacheMarkerName),
+		`{"commit_hash":"`+archive.Manifest.CommitHash+`","mode":"full","file_count":2}`)
+	mustWrite(t, filepath.Join(outDir, modelCacheMarkerName),
+		`{"archive_fingerprint":"`+archive.Fingerprint()+`","commit_hash":"`+archive.Manifest.CommitHash+`","cache_mode":"full","cached_file_count":2,"summary":{"ArticleCount":4,"SnippetCount":4,"CachedFileCount":2,"CitedFileCount":1}}`)
+
+	sum, err := Build(context.Background(), Options{Archive: archive, Cache: cache, OutDir: outDir})
+	if err != nil {
+		t.Fatalf("Build on stale output failed: %v", err)
+	}
+	if sum.CachedFileCount != 1 {
+		t.Fatalf("CachedFileCount = %d, want 1", sum.CachedFileCount)
+	}
+	if _, err := os.Lstat(filepath.Join(outDir, "code", "intlink.dart")); !os.IsNotExist(err) {
+		t.Fatalf("stale leaked file code/intlink.dart was not removed: lstat err = %v", err)
 	}
 }
