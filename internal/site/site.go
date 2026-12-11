@@ -28,7 +28,6 @@ import (
 	"github.com/yuin/goldmark/extension"
 	"github.com/yuin/goldmark/parser"
 	"github.com/yuin/goldmark/renderer"
-	gmhtml "github.com/yuin/goldmark/renderer/html"
 	"github.com/yuin/goldmark/text"
 	"github.com/yuin/goldmark/util"
 )
@@ -441,7 +440,6 @@ var markdownEnginePool = sync.Pool{
 				parser.WithAutoHeadingID(),
 			),
 			goldmark.WithRendererOptions(
-				gmhtml.WithUnsafe(),
 				renderer.WithNodeRenderers(
 					util.Prioritized(fcr, 100),
 				),
@@ -582,10 +580,16 @@ func renderArticleMarkdown(md string, spans []citation.Span, basePath string, id
 			} else if strings.HasPrefix(dest, basePath+"/wiki/") {
 				v.SetAttributeString("class", []byte("dw-article-link"))
 			}
+			if !isSafeArticleURL(string(v.Destination)) {
+				v.Destination = nil
+			}
 		case *ast.Image:
 			dest := string(v.Destination)
 			if strings.HasPrefix(dest, "../assets/") {
 				v.Destination = []byte(basePath + "/assets/" + strings.TrimPrefix(dest, "../assets/"))
+			}
+			if !isSafeArticleURL(string(v.Destination)) {
+				v.Destination = nil
 			}
 		case *ast.FencedCodeBlock:
 			// Skip mermaid diagram source from search plain text.

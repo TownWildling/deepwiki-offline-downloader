@@ -1230,12 +1230,16 @@ func parseLineAnchor(frag string) (int, int, bool) {
 }
 
 func isExcludedHref(href string) bool {
-	lower := strings.ToLower(href)
+	lower := strings.ToLower(strings.TrimSpace(href))
 	if strings.HasPrefix(lower, "http://") ||
 		strings.HasPrefix(lower, "https://") ||
 		strings.HasPrefix(lower, "mailto:") ||
 		strings.HasPrefix(lower, "ftp://") ||
 		strings.HasPrefix(lower, "tel:") ||
+		strings.HasPrefix(lower, "javascript:") ||
+		strings.HasPrefix(lower, "vbscript:") ||
+		strings.HasPrefix(lower, "data:") ||
+		strings.HasPrefix(lower, "file:") ||
 		strings.HasPrefix(lower, "//") {
 		return true
 	}
