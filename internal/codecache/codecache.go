@@ -207,8 +207,8 @@ func canReuseCache(meta CacheMetadata, requestedMode Mode, commitHash string, ci
 		}
 		// Reuse cited cache only when every requested cited file is present.
 		for _, f := range citedFiles {
-			info, err := os.Stat(filepath.Join(cacheDir, filepath.FromSlash(f)))
-			if err != nil || info.IsDir() {
+			info, err := os.Lstat(filepath.Join(cacheDir, filepath.FromSlash(f)))
+			if err != nil || !info.Mode().IsRegular() {
 				return false
 			}
 		}
@@ -477,6 +477,9 @@ func collectWorktreeFiles(cacheDir string) ([]string, error) {
 			if d.Name() == ".git" {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if !d.Type().IsRegular() {
 			return nil
 		}
 		rel, err := filepath.Rel(cacheDir, p)

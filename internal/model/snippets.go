@@ -61,6 +61,16 @@ func writeSnippets(
 		}
 	}
 
+	var cacheRoot *os.Root
+	if hasCache {
+		var err error
+		cacheRoot, err = os.OpenRoot(cache.CacheDir)
+		if err != nil {
+			return fmt.Errorf("model: open cache dir: %w", err)
+		}
+		defer cacheRoot.Close()
+	}
+
 	var missingMu sync.Mutex
 	return parallel(ctx, len(groups), func(idx int) error {
 		g := groups[idx]
@@ -69,8 +79,7 @@ func writeSnippets(
 			missing bool
 		)
 		if hasCache {
-			srcPath := filepath.Join(cache.CacheDir, filepath.FromSlash(g.path))
-			data, err := os.ReadFile(srcPath)
+			data, err := readCachedRegularFile(cacheRoot, g.path)
 			if err != nil {
 				if errors.Is(err, os.ErrNotExist) {
 					missing = true
